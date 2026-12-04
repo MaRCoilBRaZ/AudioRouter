@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal permissions for Audio Router main window",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://vb-audio.com/Cable/" },
+        { "url": "https://github.com/MaRCoilBRaZ/AudioRouter" }
+      ]
+    }
+  ]
+}

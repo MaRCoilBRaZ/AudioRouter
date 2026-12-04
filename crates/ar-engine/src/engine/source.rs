@@ -1,7 +1,7 @@
-//! Audio source thread (`cable` capture or QPC-paced `tone`) and lock-free fill publication.
+//! Audio source thread (`cable` capture or QPC-paced `tone`), dynamic output routing, and test tone mixing.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -20,9 +20,28 @@ use crate::clock::{RateEstimator, qpc_seconds};
 use crate::devices::MixFormat;
 use crate::engine::dsp::convert_to_stereo;
 use crate::engine::output::OutputShared;
+use crate::engine::tone_mix::{ToneDispatch, ToneMixer};
+use crate::engine::watchdog::StallWatchdog;
+use crate::engine::{MAX_OUTPUTS, OutputId, TestToneTarget};
 use crate::stream::{self, CaptureStream};
 use crate::tone::{ToneGen, ToneKind};
 use crate::{com, rt};
+
+const CAPTURE_STALL_TIMEOUT_S: f64 = 5.0;
+const STOP_GRACE_TIMEOUT_S: f64 = 0.055;
+
+/// Control messages sent from [`Engine`](crate::engine::Engine) to the source worker thread.
+pub enum SourceCmd {
+    AddOutput(OutputProducer),
+    RemoveOutput(OutputId),
+    PlayTestTone {
+        target: TestToneTarget,
+        kind: ToneKind,
+        level_db: f32,
+        duration: Option<Duration>,
+    },
+    StopTestTone,
+}
 
 /// Lock-free state published by the source thread for consumer fill estimation and telemetry.
 pub struct SourceShared {
@@ -32,6 +51,7 @@ pub struct SourceShared {
     last_packet_frames: AtomicU64,
     clock_ppm_bits: AtomicU64,
     discontinuities: AtomicU64,
+    exited: AtomicBool,
     error: Mutex<Option<String>>,
 }
 
@@ -44,12 +64,9 @@ impl SourceShared {
             last_packet_frames: AtomicU64::new(0),
             clock_ppm_bits: AtomicU64::new(f64::NAN.to_bits()),
             discontinuities: AtomicU64::new(0),
+            exited: AtomicBool::new(false),
             error: Mutex::new(None),
         }
-    }
-
-    pub fn total_pushed(&self) -> u64 {
-        self.total_pushed.load(Ordering::Acquire)
     }
 
     pub fn clock_ppm(&self) -> Option<f64> {
@@ -59,6 +76,14 @@ impl SourceShared {
 
     pub fn discontinuities(&self) -> u64 {
         self.discontinuities.load(Ordering::Relaxed)
+    }
+
+    pub fn set_exited(&self) {
+        self.exited.store(true, Ordering::Release);
+    }
+
+    pub fn is_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
     }
 
     pub fn set_error(&self, msg: String) {
@@ -92,11 +117,20 @@ impl SourceShared {
         (cons.occupied_len() / 2, 0, 0.0, 0)
     }
 
-    /// Pushes interleaved stereo frames to every output ring and publishes `(total_pushed, qpc_s)` atomically.
-    fn push_and_publish(&self, stereo: &[f32], frames: usize, outputs: &mut [OutputProducer]) {
+    /// Pushes interleaved stereo frames to every active non-failed output ring and publishes metadata atomically.
+    fn push_and_publish(
+        &self,
+        dispatch: &ToneDispatch<'_>,
+        frames: usize,
+        outputs: &mut [OutputProducer],
+    ) {
         // Odd sequence number marks an in-progress push across all output rings.
         self.seq.fetch_add(1, Ordering::AcqRel);
         for out in outputs.iter_mut() {
+            if out.shared.is_failed() || out.shared.is_removed() {
+                continue;
+            }
+            let stereo = dispatch.slice_for(out.id);
             if out.prod.vacant_len() >= stereo.len() {
                 let pushed = out.prod.push_slice(stereo);
                 debug_assert_eq!(pushed, stereo.len());
@@ -116,8 +150,81 @@ impl SourceShared {
 }
 
 pub struct OutputProducer {
+    pub id: OutputId,
     pub prod: HeapProd<f32>,
     pub shared: Arc<OutputShared>,
+}
+
+struct SourceRouter<'a> {
+    outputs: Vec<OutputProducer>,
+    tone_mixer: ToneMixer,
+    shared: &'a SourceShared,
+}
+
+impl<'a> SourceRouter<'a> {
+    fn new(fs: u32, prealloc_frames: usize, shared: &'a SourceShared) -> Self {
+        Self {
+            outputs: Vec::with_capacity(MAX_OUTPUTS),
+            tone_mixer: ToneMixer::new(fs, prealloc_frames),
+            shared,
+        }
+    }
+
+    fn drain_commands(&mut self, cmd_rx: &Receiver<SourceCmd>) {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                SourceCmd::AddOutput(prod) => {
+                    self.outputs.push(prod);
+                }
+                SourceCmd::RemoveOutput(id) => {
+                    if let Some(pos) = self.outputs.iter().position(|o| o.id == id) {
+                        self.outputs.swap_remove(pos);
+                    }
+                }
+                SourceCmd::PlayTestTone {
+                    target,
+                    kind,
+                    level_db,
+                    duration,
+                } => {
+                    self.tone_mixer.start(target, kind, level_db, duration);
+                }
+                SourceCmd::StopTestTone => {
+                    self.tone_mixer.stop();
+                }
+            }
+        }
+    }
+
+    fn any_output_needs_fade(&self) -> bool {
+        self.outputs.iter().any(|o| o.shared.needs_fade_source())
+    }
+
+    fn push_packet(&mut self, stereo: &mut [f32], frames: usize) {
+        let dispatch = self.tone_mixer.mix_packet(stereo);
+        self.shared
+            .push_and_publish(&dispatch, frames, &mut self.outputs);
+    }
+}
+
+fn should_stop_source(
+    router: &SourceRouter<'_>,
+    stop: &AtomicBool,
+    abort_now: &AtomicBool,
+    stop_grace_deadline: &mut Option<f64>,
+) -> bool {
+    if abort_now.load(Ordering::Acquire) {
+        return true;
+    }
+    if !stop.load(Ordering::Acquire) {
+        return false;
+    }
+    if !router.any_output_needs_fade() {
+        return true;
+    }
+    let now = qpc_seconds();
+    let deadline = *stop_grace_deadline.get_or_insert(now + STOP_GRACE_TIMEOUT_S);
+    now >= deadline
 }
 
 struct HighResTimer {
@@ -167,6 +274,14 @@ impl Drop for HighResTimer {
     }
 }
 
+struct SourceExitGuard<'a>(&'a SourceShared);
+
+impl Drop for SourceExitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_exited();
+    }
+}
+
 pub enum SourceWorkerKind {
     Cable {
         device_id: String,
@@ -183,11 +298,13 @@ pub enum SourceWorkerKind {
 
 pub fn run_source_worker(
     kind: SourceWorkerKind,
-    mut outputs: Vec<OutputProducer>,
+    cmd_rx: Receiver<SourceCmd>,
     shared: Arc<SourceShared>,
-    start_gate: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    abort_now: Arc<AtomicBool>,
 ) {
+    let _exit_guard = SourceExitGuard(&shared);
+
     match kind {
         SourceWorkerKind::Cable {
             device_id,
@@ -198,10 +315,10 @@ pub fn run_source_worker(
                 &device_id,
                 buffer_ms,
                 init_tx,
-                &mut outputs,
+                &cmd_rx,
                 &shared,
-                &start_gate,
                 &stop,
+                &abort_now,
             ) {
                 shared.set_error(format!("{err:#}"));
                 stop.store(true, Ordering::Release);
@@ -218,10 +335,10 @@ pub fn run_source_worker(
                 fs,
                 level_db,
                 rate_ppm,
-                &mut outputs,
+                &cmd_rx,
                 &shared,
-                &start_gate,
                 &stop,
+                &abort_now,
             ) {
                 shared.set_error(format!("{err:#}"));
                 stop.store(true, Ordering::Release);
@@ -241,10 +358,10 @@ fn run_cable_inner(
     device_id: &str,
     buffer_ms: u32,
     init_tx: SyncSender<anyhow::Result<MixFormat>>,
-    outputs: &mut [OutputProducer],
+    cmd_rx: &Receiver<SourceCmd>,
     shared: &SourceShared,
-    start_gate: &AtomicBool,
     stop: &AtomicBool,
+    abort_now: &AtomicBool,
 ) -> anyhow::Result<()> {
     let stream = match open_capture_on_thread(device_id, buffer_ms) {
         Ok(s) => {
@@ -259,6 +376,10 @@ fn run_cable_inner(
         }
     };
 
+    if abort_now.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
     let _mmcss = rt::boost_current_thread();
 
     let fs = stream.format.sample_rate;
@@ -267,28 +388,34 @@ fn run_cable_inner(
     let mut packet_buf = Vec::with_capacity(prealloc_frames * in_ch);
     let mut stereo_buf = vec![0.0_f32; prealloc_frames * 2];
     let mut rate_est = RateEstimator::new(0.5);
-
-    while !start_gate.load(Ordering::Acquire) {
-        if stop.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        thread::park_timeout(Duration::from_millis(5));
-    }
+    let mut router = SourceRouter::new(fs, prealloc_frames, shared);
 
     stream.start()?;
 
+    let mut watchdog = StallWatchdog::new(CAPTURE_STALL_TIMEOUT_S, qpc_seconds());
+    let mut stop_grace_deadline: Option<f64> = None;
+
     let res = (|| -> anyhow::Result<()> {
-        while !stop.load(Ordering::Relaxed) {
-            let _ = stream.wait_event(50)?;
-            if stop.load(Ordering::Relaxed) {
+        loop {
+            router.drain_commands(cmd_rx);
+            if should_stop_source(&router, stop, abort_now, &mut stop_grace_deadline) {
                 break;
             }
 
+            let _ = stream.wait_event(50)?;
+
+            router.drain_commands(cmd_rx);
+            if should_stop_source(&router, stop, abort_now, &mut stop_grace_deadline) {
+                break;
+            }
+
+            let mut got_packet = false;
             while let Some((frames_u32, info)) = stream.read_packet(&mut packet_buf)? {
                 let frames = frames_u32 as usize;
                 if frames == 0 {
                     continue;
                 }
+                got_packet = true;
 
                 if info.flags.data_discontinuity {
                     shared.discontinuities.fetch_add(1, Ordering::Relaxed);
@@ -312,7 +439,16 @@ fn run_cable_inner(
                     convert_to_stereo(&packet_buf, in_ch, stereo);
                 }
 
-                shared.push_and_publish(stereo, frames, outputs);
+                router.push_packet(stereo, frames);
+            }
+
+            if !stop.load(Ordering::Acquire) {
+                let now = qpc_seconds();
+                if got_packet {
+                    watchdog.mark_progress(now);
+                } else if watchdog.is_stalled(now) {
+                    anyhow::bail!("capture stalled");
+                }
             }
         }
         Ok(())
@@ -328,35 +464,36 @@ fn run_tone_inner(
     fs: u32,
     level_db: f32,
     tone_rate_ppm: f64,
-    outputs: &mut [OutputProducer],
+    cmd_rx: &Receiver<SourceCmd>,
     shared: &SourceShared,
-    start_gate: &AtomicBool,
     stop: &AtomicBool,
+    abort_now: &AtomicBool,
 ) -> anyhow::Result<()> {
     com::init_mta()?;
     let _mmcss = rt::boost_current_thread();
 
+    const MAX_CHUNK_FRAMES: usize = 8192;
     let mut tone = ToneGen::new(kind, fs, level_db);
     let mut rate_est = RateEstimator::new(0.5);
     let timer = HighResTimer::new();
-
-    const MAX_CHUNK_FRAMES: usize = 8192;
     let mut stereo_buf = vec![0.0_f32; MAX_CHUNK_FRAMES * 2];
-
-    while !start_gate.load(Ordering::Acquire) {
-        if stop.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        thread::park_timeout(Duration::from_millis(5));
-    }
+    let mut router = SourceRouter::new(fs, MAX_CHUNK_FRAMES, shared);
 
     let t0 = qpc_seconds();
     let rate_scale = fs as f64 * (1.0 + tone_rate_ppm * 1e-6);
     let mut produced: u64 = 0;
+    let mut stop_grace_deadline: Option<f64> = None;
 
-    while !stop.load(Ordering::Relaxed) {
+    loop {
+        router.drain_commands(cmd_rx);
+        if should_stop_source(&router, stop, abort_now, &mut stop_grace_deadline) {
+            break;
+        }
+
         timer.sleep_ms(5);
-        if stop.load(Ordering::Relaxed) {
+
+        router.drain_commands(cmd_rx);
+        if should_stop_source(&router, stop, abort_now, &mut stop_grace_deadline) {
             break;
         }
 
@@ -369,7 +506,7 @@ fn run_tone_inner(
             let chunk = due.min(MAX_CHUNK_FRAMES);
             let stereo = &mut stereo_buf[..chunk * 2];
             tone.fill_interleaved(stereo, 2);
-            shared.push_and_publish(stereo, chunk, outputs);
+            router.push_packet(stereo, chunk);
             produced += chunk as u64;
             due -= chunk;
         }

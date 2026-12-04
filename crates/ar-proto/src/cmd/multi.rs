@@ -11,7 +11,8 @@ use ar_engine::com;
 use ar_engine::devices::{Dir, find_device};
 use ar_engine::engine::drift::DriftConfig;
 use ar_engine::engine::{
-    Engine, EngineConfig, EngineSnapshot, MAX_OUTPUTS, OutputInfo, SourceConfig, parse_output_spec,
+    Engine, EngineConfig, EngineSnapshot, MAX_OUTPUTS, OutputInfo, OutputState, SourceConfig,
+    TestToneTarget, parse_output_spec,
 };
 use ar_engine::tone::ToneKind;
 use ar_engine::volume::EndpointVolume;
@@ -80,6 +81,9 @@ pub struct MultiArgs {
     /// Poll this render endpoint's Windows volume/mute every 50 ms as master gain
     #[arg(long, value_name = "RENDER_Q")]
     follow_volume: Option<String>,
+    /// Inject a 3s -18 dBFS beep test tone onto all outputs after this many seconds
+    #[arg(long, value_name = "SECONDS")]
+    test_tone_after: Option<f64>,
     /// Run duration in seconds (0 = until q or Ctrl+C)
     #[arg(long, default_value_t = 0)]
     seconds: u64,
@@ -178,6 +182,11 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
             args.tone_rate_ppm
         );
     }
+    if let Some(after_s) = args.test_tone_after
+        && (!after_s.is_finite() || after_s < 0.0)
+    {
+        anyhow::bail!("--test-tone-after must be finite and >= 0, got {after_s}");
+    }
     if args.log_interval_ms == 0 {
         anyhow::bail!("--log-interval-ms must be >= 1");
     }
@@ -248,18 +257,19 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
         Arc::clone(&stop),
     )?;
 
+    let initial_infos = engine.output_infos();
     let mut csv_writer = match &args.log {
         Some(path) => Some(create_csv_writer(
             path,
             &engine.source_info().description,
             engine.source_info().sample_rate,
-            engine.output_infos(),
+            &initial_infos,
         )?),
         None => None,
     };
 
     if !args.interactive {
-        print_startup_banner(&engine, follow.as_ref(), &args);
+        print_startup_banner(&engine, &initial_infos, follow.as_ref(), &args);
     }
 
     let raw_guard = if args.interactive {
@@ -268,7 +278,7 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
         None
     };
 
-    let n_out = engine.output_infos().len();
+    let n_out = initial_infos.len();
     let mut selected_idx = 0usize;
     let mut reported_failed = vec![false; n_out];
     let mut failure_notices: Vec<String> = Vec::new();
@@ -281,6 +291,7 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
     let mut last_vol_qpc = qpc_seconds();
     let mut last_sample_s = -0.1;
     let mut follow_warned = false;
+    let mut test_tone_triggered = false;
 
     while !stop.load(Ordering::Acquire) {
         let mut force_ui_redraw = false;
@@ -289,6 +300,7 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
             if event::poll(Duration::from_millis(25))? {
                 if let Event::Key(key) = event::read()? {
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                        let selected_id = initial_infos[selected_idx].id;
                         match (key.code, key.modifiers) {
                             (KeyCode::Char('q' | 'Q'), _) => {
                                 stop.store(true, Ordering::Release);
@@ -311,7 +323,7 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
                                 } else {
                                     -5.0
                                 };
-                                engine.adjust_output_offset_ms(selected_idx, delta);
+                                engine.adjust_output_offset_ms(selected_id, delta);
                                 force_ui_redraw = true;
                             }
                             (KeyCode::Right, m) => {
@@ -320,19 +332,19 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
                                 } else {
                                     5.0
                                 };
-                                engine.adjust_output_offset_ms(selected_idx, delta);
+                                engine.adjust_output_offset_ms(selected_id, delta);
                                 force_ui_redraw = true;
                             }
                             (KeyCode::Up, _) => {
-                                engine.adjust_output_volume_pct(selected_idx, 5.0);
+                                engine.adjust_output_volume_pct(selected_id, 5.0);
                                 force_ui_redraw = true;
                             }
                             (KeyCode::Down, _) => {
-                                engine.adjust_output_volume_pct(selected_idx, -5.0);
+                                engine.adjust_output_volume_pct(selected_id, -5.0);
                                 force_ui_redraw = true;
                             }
                             (KeyCode::Char('m' | 'M'), _) => {
-                                engine.toggle_output_mute(selected_idx);
+                                engine.toggle_output_mute(selected_id);
                                 force_ui_redraw = true;
                             }
                             _ => {}
@@ -366,13 +378,33 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
 
         let snap = engine.snapshot();
 
+        if let Some(after_s) = args.test_tone_after
+            && !test_tone_triggered
+            && snap.elapsed_s >= after_s
+        {
+            test_tone_triggered = true;
+            engine.play_test_tone(
+                TestToneTarget::All,
+                ToneKind::Beep,
+                -18.0,
+                Some(Duration::from_secs(3)),
+            )?;
+            let notice = "Test tone started (All, Beep, -18 dBFS, 3s)".to_string();
+            if args.interactive {
+                failure_notices.push(notice);
+                force_ui_redraw = true;
+            } else {
+                println!("  t={:6.1}s | {notice}", snap.elapsed_s);
+            }
+        }
+
         for (i, out) in snap.outputs.iter().enumerate() {
             if out.failed && !reported_failed[i] {
                 reported_failed[i] = true;
                 let msg = format!(
                     "Output o{} ({}) stopped: {}",
-                    i + 1,
-                    engine.output_infos()[i].name,
+                    out.id.0 + 1,
+                    out.name,
                     out.error.as_deref().unwrap_or("unknown error")
                 );
                 if args.interactive {
@@ -423,7 +455,7 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
             next_ui_s = snap.elapsed_s + ui_interval_s;
         }
 
-        if snap.source_error.is_some() || snap.all_outputs_failed {
+        if snap.source_error.is_some() || snap.all_outputs_failed || snap.stopped {
             break;
         }
         if args.seconds > 0 && snap.elapsed_s >= args.seconds as f64 {
@@ -435,7 +467,7 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
     drop(raw_guard);
 
     let source_info = engine.source_info().clone();
-    let output_infos = engine.output_infos().to_vec();
+    let output_infos = engine.output_infos();
     let final_snap = engine.shutdown()?;
 
     if let Some(writer) = csv_writer.as_mut() {
@@ -466,17 +498,22 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn print_startup_banner(engine: &Engine, follow: Option<&FollowVolume>, args: &MultiArgs) {
+fn print_startup_banner(
+    engine: &Engine,
+    output_infos: &[OutputInfo],
+    follow: Option<&FollowVolume>,
+    args: &MultiArgs,
+) {
     let src = engine.source_info();
     println!(
         "Source : {} | {} Hz {}ch",
         src.description, src.sample_rate, src.channels
     );
-    for out in engine.output_infos() {
+    for out in output_infos {
         let buf_ms = (out.buffer_frames as f64 / out.format.sample_rate as f64) * 1000.0;
         println!(
             "Out o{}: {} | {} | buf {}f ({buf_ms:.1} ms) | offset {:.1} ms | vol {:.0}%",
-            out.index + 1,
+            out.id.0 + 1,
             out.name,
             format_mix(Some(out.format)),
             out.buffer_frames,
@@ -494,6 +531,9 @@ fn print_startup_banner(engine: &Engine, follow: Option<&FollowVolume>, args: &M
     }
     if args.silent {
         println!("Output : --silent (DSP active, zeroing final WASAPI buffer)");
+    }
+    if let Some(after_s) = args.test_tone_after {
+        println!("Tone   : injecting All/Beep -18.0 dBFS for 3s at t={after_s:.1}s");
     }
     if let Some(path) = &args.log {
         println!("CSV log: {}", path.display());
@@ -517,7 +557,7 @@ fn create_csv_writer(
         writeln!(
             w,
             "# o{} = {} | {} Hz {}ch | offset {:.1} ms",
-            out.index + 1,
+            out.id.0 + 1,
             out.name,
             out.format.sample_rate,
             out.format.channels,
@@ -528,7 +568,7 @@ fn create_csv_writer(
 
     let mut header = String::from("t_s,src_clock_ppm,master_gain_db");
     for out in outputs {
-        let n = out.index + 1;
+        let n = out.id.0 + 1;
         header.push_str(&format!(
             ",o{n}_fill_ms,o{n}_corr_ppm,o{n}_clock_ppm,o{n}_underruns,o{n}_overflows,o{n}_offset_ms"
         ));
@@ -576,19 +616,28 @@ fn write_csv_row(w: &mut BufWriter<File>, snap: &EngineSnapshot) -> anyhow::Resu
 fn print_status_line(snap: &EngineSnapshot) {
     let mut line = format!("  t={:6.1}s", snap.elapsed_s);
     for out in &snap.outputs {
-        let n = out.index + 1;
-        if out.failed {
-            line.push_str(&format!(" | o{n}: FAILED"));
-        } else {
-            let fill = out
-                .fill_ms
-                .map(|v| format!("{v:.1}ms"))
-                .unwrap_or_else(|| "n/a".to_string());
-            line.push_str(&format!(
-                " | o{n}: fill={fill} corr={:+.1}ppm ur={}",
-                out.corr_ppm, out.underruns
-            ));
+        let n = out.id.0 + 1;
+        match out.state {
+            OutputState::Failed => {
+                line.push_str(&format!(" | o{n}: Failed"));
+            }
+            OutputState::Starting => {
+                line.push_str(&format!(" | o{n}: Starting"));
+            }
+            OutputState::Running => {
+                let fill = out
+                    .fill_ms
+                    .map(|v| format!("{v:.1}ms"))
+                    .unwrap_or_else(|| "n/a".to_string());
+                line.push_str(&format!(
+                    " | o{n}: Running fill={fill} corr={:+.1}ppm ur={}",
+                    out.corr_ppm, out.underruns
+                ));
+            }
         }
+    }
+    if let Some(target) = snap.test_tone {
+        line.push_str(&format!(" | tone={target:?}"));
     }
     println!("{line}");
 }
@@ -613,10 +662,14 @@ fn render_interactive_table(
         (Some(name), Some(db)) => format!(" | master \"{name}\": {db:.1} dB"),
         _ => String::new(),
     };
+    let tone_str = match snap.test_tone {
+        Some(t) => format!(" | tone: {t:?}"),
+        None => String::new(),
+    };
 
     write!(
         out,
-        "ar-proto multi  t={:.1}s | source: {} ({} Hz, clk {src_ppm}, disc {}){master_str}\r\n",
+        "ar-proto multi  t={:.1}s | source: {} ({} Hz, clk {src_ppm}, disc {}){master_str}{tone_str}\r\n",
         snap.elapsed_s, src.description, src.sample_rate, snap.src_discontinuities
     )?;
     write!(
@@ -632,12 +685,8 @@ fn render_interactive_table(
         "---  ---  -----------------------------------  -------------------  -------  -----  ----  -------  --------  --------  ----  ----  -----\r\n"
     )?;
 
-    for (i, (info, st)) in engine
-        .output_infos()
-        .iter()
-        .zip(snap.outputs.iter())
-        .enumerate()
-    {
+    let output_infos = engine.output_infos();
+    for (i, (info, st)) in output_infos.iter().zip(snap.outputs.iter()).enumerate() {
         let sel = if i == selected_idx { ">" } else { " " };
         let name = truncate_ascii(&info.name, 35);
         let fmt = format!("{}Hz {}ch", info.format.sample_rate, info.format.channels);
@@ -654,13 +703,17 @@ fn render_interactive_table(
             .clock_ppm
             .map(|v| format!("{v:+7.1}"))
             .unwrap_or_else(|| "     n/a".to_string());
-        let state = if st.failed { "FAIL" } else { "OK" };
+        let state = match st.state {
+            OutputState::Starting => "START",
+            OutputState::Running => "RUN",
+            OutputState::Failed => "FAIL",
+        };
         let mute_str = if st.muted { "YES" } else { "no" };
 
         write!(
             out,
             " {sel}   o{:<2}  {:<35}  {:<19}  {:5.0}ms  {:4.0}%  {:<4}  {fill}  {corr}  {clk}  {:>4}  {:>4}  {state}\r\n",
-            i + 1,
+            st.id.0 + 1,
             name,
             fmt,
             st.offset_ms,
@@ -741,12 +794,19 @@ fn print_summary(
             .map(|v| format!("{v:.2} ms"))
             .unwrap_or_else(|| "n/a".to_string());
 
-        println!("\n  [o{}] {} | {}", i + 1, info.name, format_mix(Some(info.format)));
+        println!(
+            "\n  [o{}] {} | {}",
+            info.id.0 + 1,
+            info.name,
+            format_mix(Some(info.format))
+        );
         if out.failed {
             println!(
                 "    status                 : FAILED ({})",
                 out.error.as_deref().unwrap_or("unknown error")
             );
+        } else {
+            println!("    status                 : {:?}", out.state);
         }
         println!("    mean corr (2nd half)   : {mean_corr:+.2} ppm");
         println!("    device clock vs QPC    : {dev_clk_str}");

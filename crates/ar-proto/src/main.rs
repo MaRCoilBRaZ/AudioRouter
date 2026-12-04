@@ -26,6 +26,8 @@ enum Commands {
     Volume(cmd::volume::VolumeArgs),
     /// Route one source simultaneously to 1..10 output devices with drift correction
     Multi(cmd::multi::MultiArgs),
+    /// Run the high-level Audio Router service with hotplug, default switching, and volume follow
+    Router(cmd::router::RouterArgs),
 }
 
 fn main() {
@@ -37,6 +39,7 @@ fn main() {
         Commands::Default(args) => cmd::default::run(args),
         Commands::Volume(args) => cmd::volume::run(args),
         Commands::Multi(args) => cmd::multi::run(args),
+        Commands::Router(args) => cmd::router::run(args),
     };
 
     if let Err(err) = res {

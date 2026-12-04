@@ -1,0 +1,143 @@
+@import "@fontsource-variable/archivo/standard.css";
+
+:root {
+  --bg: #0F1B33;
+  --sidebar: #0B1528;
+  --panel: #1B2B4A;
+  --panel-2: #22345A;
+  --rule: #2A3B5C;
+  --ink: #EEF2F7;
+  --silver: #C9D2DE;
+  --muted: #8D9AB0;
+  --on: #3DDC97;
+  --error: #FF6B6B;
+  --jack-1: #3D7BFF;
+  --jack-2: #22C3D6;
+  --jack-3: #8B6CF6;
+
+  --snap: 90ms steps(1, end);
+
+  scrollbar-color: var(--rule) var(--sidebar);
+  scrollbar-width: thin;
+  accent-color: #3D7BFF;
+}
+
+::selection {
+  background: rgba(61, 123, 255, 0.35);
+  color: var(--ink);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--ink);
+  caret-color: var(--ink);
+  font-family: "Archivo Variable", sans-serif;
+  font-size: 14px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  font-stretch: 100%;
+  -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  height: 100dvh;
+  overflow: hidden;
+}
+
+button,
+input {
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+:focus-visible {
+  outline: 2px solid var(--silver);
+  outline-offset: 2px;
+}
+
+.silk {
+  font-stretch: 112%;
+  font-variation-settings: "wdth" 112;
+  color: var(--silver);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  background: var(--sidebar);
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  margin: 0;
+  cursor: pointer;
+}
+
+input[type="range"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 2px;
+  background: var(--ink);
+  border: 1px solid var(--sidebar);
+}
+
+input[type="range"]::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 2px;
+  background: var(--ink);
+  border: 1px solid var(--sidebar);
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(11, 21, 40, 0.78);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

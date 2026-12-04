@@ -1,13 +1,16 @@
-//! Multi-output "Listen Together" audio engine with adaptive drift correction.
+//! Dynamic multi-output "Listen Together" audio engine with adaptive drift correction.
 
 pub mod drift;
 pub mod dsp;
 mod output;
+mod registry;
 mod source;
+mod tone_mix;
+mod watchdog;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -19,8 +22,11 @@ use crate::clock::qpc_seconds;
 use crate::com;
 use crate::devices::{Dir, MixFormat, find_device};
 use crate::engine::drift::DriftConfig;
-use crate::engine::output::{OutputShared, OutputWorkerArgs, run_output_worker};
-use crate::engine::source::{OutputProducer, SourceShared, SourceWorkerKind, run_source_worker};
+use crate::engine::output::{OutputOpenedInfo, OutputShared, OutputWorkerArgs, run_output_worker};
+use crate::engine::registry::{OutputRegistry, TestToneTracker};
+use crate::engine::source::{
+    OutputProducer, SourceCmd, SourceShared, SourceWorkerKind, run_source_worker,
+};
 use crate::tone::ToneKind;
 
 /// Maximum number of simultaneous output endpoints supported by the engine.
@@ -29,15 +35,34 @@ pub const MAX_OUTPUTS: usize = 10;
 /// Maximum latency offset in milliseconds for each output delay line.
 pub const MAX_OFFSET_MS: f64 = 1000.0;
 
-/// Parsed configuration for a single render output endpoint.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+const REMOVE_FADEOUT_WAIT: Duration = Duration::from_millis(40);
+
+/// Stable identifier assigned monotonically to each added output for the lifetime of an [`Engine`].
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct OutputId(pub u64);
+
+/// Configuration for a single render output endpoint.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutputSpec {
     pub query: String,
     pub offset_ms: f64,
     pub vol_pct: f32,
+    pub muted: bool,
 }
 
-/// Parses `--out "<Q>[,offset=<ms>][,vol=<pct>]"` specifications.
+/// Parses `--out "<Q>[,offset=<ms>][,vol=<pct>]"` specifications (`muted` defaults to `false`).
 pub fn parse_output_spec(raw: &str) -> anyhow::Result<OutputSpec> {
     let mut parts = raw.split(',');
     let query = parts
@@ -97,6 +122,7 @@ pub fn parse_output_spec(raw: &str) -> anyhow::Result<OutputSpec> {
         query,
         offset_ms: offset_ms.unwrap_or(0.0),
         vol_pct: vol_pct.unwrap_or(100.0),
+        muted: false,
     })
 }
 
@@ -142,6 +168,21 @@ pub fn check_feedback_guard(source_name: &str, output_name: &str) -> anyhow::Res
     Ok(())
 }
 
+/// Lifecycle state of an active output stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum OutputState {
+    Starting,
+    Running,
+    Failed,
+}
+
+/// Target selection for injected test tones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TestToneTarget {
+    All,
+    Output(OutputId),
+}
+
 /// Audio source configuration for [`Engine`].
 #[derive(Debug, Clone)]
 pub enum SourceConfig {
@@ -181,7 +222,8 @@ pub struct SourceInfo {
 /// Static metadata for one opened output stream.
 #[derive(Debug, Clone)]
 pub struct OutputInfo {
-    pub index: usize,
+    pub id: OutputId,
+    pub device_id: String,
     pub name: String,
     pub format: MixFormat,
     pub buffer_frames: u32,
@@ -192,7 +234,10 @@ pub struct OutputInfo {
 /// Live telemetry snapshot for one output stream.
 #[derive(Debug, Clone)]
 pub struct OutputSnapshot {
-    pub index: usize,
+    pub id: OutputId,
+    pub device_id: String,
+    pub name: String,
+    pub state: OutputState,
     pub offset_ms: f64,
     pub vol_pct: f32,
     pub muted: bool,
@@ -214,40 +259,68 @@ pub struct EngineSnapshot {
     pub src_discontinuities: u64,
     pub master_gain_db: Option<f32>,
     pub source_error: Option<String>,
+    pub stopped: bool,
     pub all_outputs_failed: bool,
+    pub test_tone: Option<TestToneTarget>,
     pub outputs: Vec<OutputSnapshot>,
 }
 
-/// Running multi-output audio routing engine.
-pub struct Engine {
-    source_info: SourceInfo,
-    output_infos: Vec<OutputInfo>,
-    src_shared: Arc<SourceShared>,
-    out_shared: Vec<Arc<OutputShared>>,
-    master_gain_db_bits: Arc<AtomicU32>,
-    stop: Arc<AtomicBool>,
-    start_qpc: f64,
-    source_thread: Option<JoinHandle<()>>,
-    output_threads: Vec<JoinHandle<()>>,
+struct OutputEntry {
+    info: OutputInfo,
+    shared: Arc<OutputShared>,
+    out_stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+    removing: bool,
+}
+
+struct EngineControl {
+    registry: OutputRegistry<OutputEntry>,
+    test_tone: TestToneTracker,
 }
 
 struct ResolvedOutput {
-    id: String,
+    device_id: String,
     name: String,
     spec: OutputSpec,
 }
 
+/// Dynamic multi-output audio routing engine.
+pub struct Engine {
+    source_info: SourceInfo,
+    src_shared: Arc<SourceShared>,
+    cmd_tx: Mutex<mpsc::Sender<SourceCmd>>,
+    control: Mutex<EngineControl>,
+    buffer_ms: u32,
+    no_drift_correction: bool,
+    silent: bool,
+    drift_cfg: DriftConfig,
+    master_gain_bits: Arc<AtomicU32>,
+    master_gain_db_bits: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+    abort_now: Arc<AtomicBool>,
+    start_qpc: f64,
+    source_thread: Option<JoinHandle<()>>,
+}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    fn check() {
+        assert_send_sync::<Engine>();
+    }
+    let _ = check;
+};
+
 impl Engine {
-    /// Opens all endpoints, starts the source, waits for `target_ms` prefill, and starts all outputs.
+    /// Starts the audio source and opens any initial outputs (`0..=MAX_OUTPUTS`).
     pub fn start(cfg: EngineConfig) -> anyhow::Result<Self> {
         Self::start_with_stop(cfg, Arc::new(AtomicBool::new(false)))
     }
 
     /// Same as [`Engine::start`], using a caller-supplied stop flag (e.g. bound to `Ctrl+C`).
     pub fn start_with_stop(mut cfg: EngineConfig, stop: Arc<AtomicBool>) -> anyhow::Result<Self> {
-        if cfg.outputs.is_empty() || cfg.outputs.len() > MAX_OUTPUTS {
+        if cfg.outputs.len() > MAX_OUTPUTS {
             anyhow::bail!(
-                "expected 1..={MAX_OUTPUTS} outputs, got {}",
+                "expected 0..={MAX_OUTPUTS} outputs, got {}",
                 cfg.outputs.len()
             );
         }
@@ -261,7 +334,7 @@ impl Engine {
 
         com::init_mta()?;
 
-        // 1. Resolve source and output endpoints first and run the feedback guard before opening streams.
+        // 1. Resolve source and validate initial output list up front (all-or-nothing startup).
         let (src_device_id, src_desc, is_cable) = match &cfg.source {
             SourceConfig::Cable { device_query } => {
                 let dev = find_device(Dir::Capture, device_query)?;
@@ -274,6 +347,17 @@ impl Engine {
                 level_db,
                 rate_ppm,
             } => {
+                if !level_db.is_finite() {
+                    anyhow::bail!("tone source level_db must be finite");
+                }
+                if !rate_ppm.is_finite() {
+                    anyhow::bail!("tone source rate_ppm must be finite");
+                }
+                if let ToneKind::Sine { freq_hz } = kind
+                    && (!freq_hz.is_finite() || *freq_hz <= 0.0)
+                {
+                    anyhow::bail!("tone source sine frequency must be finite and > 0");
+                }
                 let kind_str = match kind {
                     ToneKind::Click => "click".to_string(),
                     ToneKind::Beep => "beep".to_string(),
@@ -286,39 +370,34 @@ impl Engine {
         };
 
         let mut resolved_outputs = Vec::with_capacity(cfg.outputs.len());
+        let mut resolved_ids = Vec::with_capacity(cfg.outputs.len());
         for spec in &cfg.outputs {
             let dev = find_device(Dir::Render, &spec.query)?;
-            let id = dev.get_id()?;
+            let device_id = dev.get_id()?;
             let name = dev.get_friendlyname().unwrap_or_else(|_| spec.query.clone());
             if is_cable {
                 check_feedback_guard(&src_desc, &name)?;
             }
+            resolved_ids.push(device_id.clone());
             resolved_outputs.push(ResolvedOutput {
-                id,
+                device_id,
                 name,
                 spec: spec.clone(),
             });
         }
+        OutputRegistry::<OutputEntry>::validate_initial_batch(&resolved_ids, MAX_OUTPUTS)?;
 
-        // 2. Query/open the capture format if cable so rings match source sample rate Fs.
+        // 2. Spawn the source worker and wait for the capture stream (if cable) to open.
         let src_shared = Arc::new(SourceShared::new());
-        let src_start_gate = Arc::new(AtomicBool::new(false));
-        let out_start_gate = Arc::new(AtomicBool::new(false));
-        let master_gain_db_bits = Arc::new(AtomicU32::new(
-            cfg.initial_master_gain_db.unwrap_or(f32::NAN).to_bits(),
-        ));
+        let abort_now = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
 
-        let (src_fmt, src_init_rx, src_worker_kind_template) = if let Some(dev_id) = src_device_id {
-            let dev = find_device(Dir::Capture, &dev_id)?;
-            let client = dev.get_iaudioclient()?;
-            let wf = client.get_mixformat()?;
-            let fs = wf.get_samplespersec();
-            let ch = wf.get_nchannels();
+        let (src_fmt, src_init_rx, src_worker_kind) = if let Some(dev_id) = src_device_id {
             let (tx, rx) = mpsc::sync_channel(1);
             (
                 MixFormat {
-                    sample_rate: fs,
-                    channels: ch,
+                    sample_rate: 48_000,
+                    channels: 2,
                     bits: 32,
                     float: true,
                 },
@@ -355,226 +434,417 @@ impl Engine {
             )
         };
 
-        let fs = src_fmt.sample_rate;
-        let ring_cap_samples = (fs as usize * 2) * 2;
-        let mut producers = Vec::with_capacity(resolved_outputs.len());
-        let mut out_shared = Vec::with_capacity(resolved_outputs.len());
-        let mut output_threads = Vec::with_capacity(resolved_outputs.len());
-        let mut out_init_rxs = Vec::with_capacity(resolved_outputs.len());
-        let main_thread = thread::current();
-
-        // 3. Spawn output threads to open all render streams and pre-allocate buffers on their own MTA threads.
-        for (idx, rout) in resolved_outputs.iter().enumerate() {
-            let rb = HeapRb::<f32>::new(ring_cap_samples);
-            let (prod, cons) = rb.split();
-            let shared = Arc::new(OutputShared::new(
-                rout.spec.offset_ms,
-                rout.spec.vol_pct,
-                cfg.initial_master_gain,
-            ));
-            producers.push(OutputProducer {
-                prod,
-                shared: Arc::clone(&shared),
-            });
-            out_shared.push(Arc::clone(&shared));
-
-            let (tx, rx) = mpsc::sync_channel(1);
-            out_init_rxs.push(rx);
-
-            let worker_args = OutputWorkerArgs {
-                device_id: rout.id.clone(),
-                buffer_ms: cfg.buffer_ms,
-                cons,
-                src_fs: fs,
-                drift_cfg: cfg.drift,
-                no_drift_correction: cfg.no_drift_correction,
-                silent: cfg.silent,
-                src_shared: Arc::clone(&src_shared),
-                shared,
-                init_tx: tx,
-                start_gate: Arc::clone(&out_start_gate),
-                stop: Arc::clone(&stop),
-                main_thread: main_thread.clone(),
-            };
-            let handle = thread::Builder::new()
-                .name(format!("ar-out-{}", idx + 1))
-                .spawn(move || run_output_worker(worker_args))
-                .context("failed to spawn output render thread")?;
-            output_threads.push(handle);
-        }
-
-        let mut output_infos = Vec::with_capacity(resolved_outputs.len());
-        for (idx, (rx, rout)) in out_init_rxs.into_iter().zip(resolved_outputs.iter()).enumerate() {
-            match rx.recv() {
-                Ok(Ok(opened)) => {
-                    output_infos.push(OutputInfo {
-                        index: idx,
-                        name: rout.name.clone(),
-                        format: opened.format,
-                        buffer_frames: opened.buffer_frames,
-                        initial_offset_ms: rout.spec.offset_ms,
-                        initial_vol_pct: rout.spec.vol_pct,
-                    });
-                }
-                Ok(Err(err)) => {
-                    stop.store(true, Ordering::Release);
-                    for h in &output_threads {
-                        h.thread().unpark();
-                    }
-                    for h in output_threads {
-                        let _ = h.join();
-                    }
-                    anyhow::bail!("output {} ({}) failed to open: {err:#}", idx + 1, rout.name);
-                }
-                Err(_) => {
-                    stop.store(true, Ordering::Release);
-                    for h in &output_threads {
-                        h.thread().unpark();
-                    }
-                    for h in output_threads {
-                        let _ = h.join();
-                    }
-                    anyhow::bail!(
-                        "output {} ({}) exited unexpectedly during setup",
-                        idx + 1,
-                        rout.name
-                    );
-                }
-            }
-        }
-
-        while !out_shared.iter().all(|s| s.ready.load(Ordering::Acquire)) {
-            thread::park_timeout(Duration::from_millis(5));
-        }
-
-        // 4. Spawn source thread and wait for its stream to open (if cable), then release it.
         let src_shared_bg = Arc::clone(&src_shared);
-        let src_gate_bg = Arc::clone(&src_start_gate);
         let stop_bg = Arc::clone(&stop);
+        let abort_bg = Arc::clone(&abort_now);
         let source_thread = thread::Builder::new()
             .name("ar-source".to_string())
             .spawn(move || {
-                run_source_worker(
-                    src_worker_kind_template,
-                    producers,
-                    src_shared_bg,
-                    src_gate_bg,
-                    stop_bg,
-                );
+                run_source_worker(src_worker_kind, cmd_rx, src_shared_bg, stop_bg, abort_bg);
             })
             .context("failed to spawn source thread")?;
 
         let actual_src_fmt = if let Some(rx) = src_init_rx {
-            match rx.recv() {
+            match wait_init_with_stop(&rx, &stop, OPEN_TIMEOUT) {
                 Ok(Ok(fmt)) => fmt,
                 Ok(Err(err)) => {
+                    abort_now.store(true, Ordering::Release);
                     stop.store(true, Ordering::Release);
                     source_thread.thread().unpark();
-                    for h in &output_threads {
-                        h.thread().unpark();
-                    }
                     let _ = source_thread.join();
-                    for h in output_threads {
-                        let _ = h.join();
-                    }
                     anyhow::bail!("source \"{src_desc}\" failed to open: {err:#}");
                 }
-                Err(_) => {
+                Err(reason) => {
+                    abort_now.store(true, Ordering::Release);
                     stop.store(true, Ordering::Release);
                     source_thread.thread().unpark();
-                    for h in &output_threads {
-                        h.thread().unpark();
-                    }
                     let _ = source_thread.join();
-                    for h in output_threads {
-                        let _ = h.join();
-                    }
-                    anyhow::bail!("source \"{src_desc}\" exited unexpectedly during setup");
+                    anyhow::bail!("source \"{src_desc}\" failed during setup: {reason}");
                 }
             }
         } else {
             src_fmt
         };
 
-        // All streams are now open: start the source and wait until each ring holds target_ms.
-        src_start_gate.store(true, Ordering::Release);
-        source_thread.thread().unpark();
+        let initial_master = if cfg.initial_master_gain.is_finite() {
+            cfg.initial_master_gain.max(0.0)
+        } else {
+            0.0
+        };
+        let master_gain_bits = Arc::new(AtomicU32::new(initial_master.to_bits()));
+        let master_gain_db_bits = Arc::new(AtomicU32::new(
+            cfg.initial_master_gain_db.unwrap_or(f32::NAN).to_bits(),
+        ));
 
-        let target_frames = ((cfg.target_ms / 1000.0) * f64::from(fs)).ceil().max(1.0) as u64;
-        let prefill_deadline = qpc_seconds() + 5.0;
-        while src_shared.total_pushed() < target_frames {
-            if let Some(err) = src_shared.error() {
-                stop.store(true, Ordering::Release);
-                for h in &output_threads {
-                    h.thread().unpark();
-                }
-                let _ = source_thread.join();
-                for h in output_threads {
-                    let _ = h.join();
-                }
-                anyhow::bail!("source failed during prefill: {err}");
-            }
-            if stop.load(Ordering::Acquire) || qpc_seconds() > prefill_deadline {
-                stop.store(true, Ordering::Release);
-                for h in &output_threads {
-                    h.thread().unpark();
-                }
-                let _ = source_thread.join();
-                for h in output_threads {
-                    let _ = h.join();
-                }
-                anyhow::bail!("timed out waiting for source prefill ({target_frames} frames)");
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-
-        // 5. Release all output threads simultaneously to prefill WASAPI silence and start streams.
-        let start_qpc = qpc_seconds();
-        out_start_gate.store(true, Ordering::Release);
-        for h in &output_threads {
-            h.thread().unpark();
-        }
-
-        Ok(Self {
+        let engine = Self {
             source_info: SourceInfo {
                 description: src_desc,
                 sample_rate: actual_src_fmt.sample_rate,
                 channels: actual_src_fmt.channels,
                 is_cable,
             },
-            output_infos,
             src_shared,
-            out_shared,
+            cmd_tx: Mutex::new(cmd_tx),
+            control: Mutex::new(EngineControl {
+                registry: OutputRegistry::new(MAX_OUTPUTS),
+                test_tone: TestToneTracker::default(),
+            }),
+            buffer_ms: cfg.buffer_ms,
+            no_drift_correction: cfg.no_drift_correction,
+            silent: cfg.silent,
+            drift_cfg: cfg.drift,
+            master_gain_bits,
             master_gain_db_bits,
             stop,
-            start_qpc,
+            abort_now,
+            start_qpc: qpc_seconds(),
             source_thread: Some(source_thread),
-            output_threads,
-        })
+        };
+
+        // 3. Open each initial output along the unified dynamic path; abort cleanly on any failure.
+        for (idx, rout) in resolved_outputs.into_iter().enumerate() {
+            if let Err(err) = engine.add_resolved_output(rout) {
+                engine.abort_and_join();
+                anyhow::bail!("initial output {} failed to open: {err:#}", idx + 1);
+            }
+        }
+
+        Ok(engine)
     }
 
+    /// Returns static metadata for the active audio source.
     pub fn source_info(&self) -> &SourceInfo {
         &self.source_info
     }
 
-    pub fn output_infos(&self) -> &[OutputInfo] {
-        &self.output_infos
-    }
-
-    pub fn stop_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.stop)
-    }
-
-    pub fn stop(&self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = &self.source_thread {
-            h.thread().unpark();
+    /// Dynamically resolves, opens, and attaches a new render output while the engine is running.
+    pub fn add_output(&self, spec: OutputSpec) -> anyhow::Result<OutputId> {
+        if self.is_stopped() {
+            anyhow::bail!("engine is stopped");
         }
-        for h in &self.output_threads {
-            h.thread().unpark();
+        com::init_mta()?;
+        let dev = find_device(Dir::Render, &spec.query)?;
+        let device_id = dev.get_id()?;
+        let name = dev.get_friendlyname().unwrap_or_else(|_| spec.query.clone());
+        if self.source_info.is_cable {
+            check_feedback_guard(&self.source_info.description, &name)?;
+        }
+        self.add_resolved_output(ResolvedOutput {
+            device_id,
+            name,
+            spec,
+        })
+    }
+
+    fn add_resolved_output(&self, rout: ResolvedOutput) -> anyhow::Result<OutputId> {
+        let initial_offset_ms = if rout.spec.offset_ms.is_finite() {
+            rout.spec.offset_ms.clamp(0.0, MAX_OFFSET_MS)
+        } else {
+            0.0
+        };
+        let initial_vol_pct = if rout.spec.vol_pct.is_finite() {
+            rout.spec.vol_pct.clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+
+        let id = {
+            let mut guard = self
+                .control
+                .lock()
+                .map_err(|_| anyhow::anyhow!("engine control mutex poisoned"))?;
+            if self.is_stopped() {
+                anyhow::bail!("engine is stopped");
+            }
+            guard.registry.reserve(&rout.device_id, &rout.name)?
+        };
+
+        let fs = self.source_info.sample_rate;
+        let ring_cap_samples = (fs as usize * 2) * 2;
+        let rb = HeapRb::<f32>::new(ring_cap_samples);
+        let (prod, cons) = rb.split();
+        let master_gain = f32::from_bits(self.master_gain_bits.load(Ordering::Acquire));
+        let shared = Arc::new(OutputShared::new(
+            initial_offset_ms,
+            initial_vol_pct,
+            rout.spec.muted,
+            master_gain,
+        ));
+        let out_stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<anyhow::Result<OutputOpenedInfo>>(1);
+
+        let worker_args = OutputWorkerArgs {
+            device_id: rout.device_id.clone(),
+            buffer_ms: self.buffer_ms,
+            cons,
+            src_fs: fs,
+            drift_cfg: self.drift_cfg,
+            no_drift_correction: self.no_drift_correction,
+            silent: self.silent,
+            src_shared: Arc::clone(&self.src_shared),
+            shared: Arc::clone(&shared),
+            init_tx: tx,
+            out_stop: Arc::clone(&out_stop),
+            stop: Arc::clone(&self.stop),
+            abort_now: Arc::clone(&self.abort_now),
+        };
+
+        let handle = match thread::Builder::new()
+            .name(format!("ar-out-{}", id.0))
+            .spawn(move || run_output_worker(worker_args))
+        {
+            Ok(h) => h,
+            Err(err) => {
+                self.cancel_pending_id(id);
+                return Err(err).context("failed to spawn output render thread");
+            }
+        };
+
+        let opened = match wait_init_with_stop(&rx, &self.stop, OPEN_TIMEOUT) {
+            Ok(Ok(info)) => info,
+            Ok(Err(err)) => {
+                out_stop.store(true, Ordering::Release);
+                handle.thread().unpark();
+                let _ = handle.join();
+                self.cancel_pending_id(id);
+                anyhow::bail!("output \"{}\" failed to open: {err:#}", rout.name);
+            }
+            Err(reason) => {
+                out_stop.store(true, Ordering::Release);
+                handle.thread().unpark();
+                let _ = handle.join();
+                self.cancel_pending_id(id);
+                anyhow::bail!("output \"{}\" failed to open: {reason}", rout.name);
+            }
+        };
+
+        let send_res = self.send_source_cmd(SourceCmd::AddOutput(OutputProducer {
+            id,
+            prod,
+            shared: Arc::clone(&shared),
+        }));
+        if let Err(err) = send_res {
+            out_stop.store(true, Ordering::Release);
+            handle.thread().unpark();
+            let _ = handle.join();
+            self.cancel_pending_id(id);
+            return Err(err);
+        }
+
+        let info = OutputInfo {
+            id,
+            device_id: rout.device_id,
+            name: rout.name,
+            format: opened.format,
+            buffer_frames: opened.buffer_frames,
+            initial_offset_ms,
+            initial_vol_pct,
+        };
+
+        let mut guard = self
+            .control
+            .lock()
+            .map_err(|_| anyhow::anyhow!("engine control mutex poisoned"))?;
+        if self.stop.load(Ordering::Acquire) {
+            guard.registry.cancel_pending(id);
+            drop(guard);
+            let _ = self.send_source_cmd(SourceCmd::RemoveOutput(id));
+            out_stop.store(true, Ordering::Release);
+            handle.thread().unpark();
+            let _ = handle.join();
+            anyhow::bail!("engine stopped while adding output");
+        }
+
+        // Refresh master gain under the control lock so concurrent `set_master_gain` is never missed.
+        let latest_master = self.master_gain_bits.load(Ordering::Acquire);
+        shared
+            .master_gain_bits
+            .store(latest_master, Ordering::Relaxed);
+
+        guard.registry.commit_pending(
+            id,
+            OutputEntry {
+                info,
+                shared,
+                out_stop,
+                handle: Some(handle),
+                removing: false,
+            },
+        )?;
+
+        Ok(id)
+    }
+
+    fn cancel_pending_id(&self, id: OutputId) {
+        if let Ok(mut guard) = self.control.lock() {
+            guard.registry.cancel_pending(id);
         }
     }
 
+    /// Smoothly fades out (if `Running`), stops, joins, and removes an output by [`OutputId`].
+    pub fn remove_output(&self, id: OutputId) -> anyhow::Result<()> {
+        let (shared, out_stop, thread, stop_tone) = {
+            let mut guard = self
+                .control
+                .lock()
+                .map_err(|_| anyhow::anyhow!("engine control mutex poisoned"))?;
+            let entry = guard
+                .registry
+                .get_mut(id)
+                .filter(|e| !e.removing)
+                .ok_or_else(|| anyhow::anyhow!("unknown output id {}", id.0))?;
+            entry.removing = true;
+            let shared = Arc::clone(&entry.shared);
+            let out_stop = Arc::clone(&entry.out_stop);
+            let thread = entry.handle.as_ref().map(|h| h.thread().clone());
+            let stop_tone = guard.test_tone.clear_if_target(id);
+            (shared, out_stop, thread, stop_tone)
+        };
+
+        shared.fading_out.store(true, Ordering::Release);
+        if stop_tone {
+            let _ = self.send_source_cmd(SourceCmd::StopTestTone);
+        }
+
+        if shared.state() == OutputState::Running {
+            let fade_end = qpc_seconds() + REMOVE_FADEOUT_WAIT.as_secs_f64();
+            while shared.state() == OutputState::Running
+                && !shared.exited.load(Ordering::Acquire)
+                && qpc_seconds() < fade_end
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        shared.removed.store(true, Ordering::Release);
+        let _ = self.send_source_cmd(SourceCmd::RemoveOutput(id));
+        out_stop.store(true, Ordering::Release);
+        if let Some(t) = thread {
+            t.unpark();
+        }
+
+        let handle = {
+            let mut guard = self
+                .control
+                .lock()
+                .map_err(|_| anyhow::anyhow!("engine control mutex poisoned"))?;
+            guard.registry.get_mut(id).and_then(|e| e.handle.take())
+        };
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+
+        let mut guard = self
+            .control
+            .lock()
+            .map_err(|_| anyhow::anyhow!("engine control mutex poisoned"))?;
+        guard.registry.remove(id);
+        Ok(())
+    }
+
+    /// Returns static metadata for all active outputs in insertion order.
+    pub fn output_infos(&self) -> Vec<OutputInfo> {
+        let Ok(guard) = self.control.lock() else {
+            return Vec::new();
+        };
+        guard
+            .registry
+            .iter()
+            .map(|(_, _, entry)| entry.info.clone())
+            .collect()
+    }
+
+    /// Sets delay offset in milliseconds for `id`, returning `false` if `id` is unknown.
+    pub fn set_output_offset_ms(&self, id: OutputId, offset_ms: f64) -> bool {
+        let Ok(guard) = self.control.lock() else {
+            return false;
+        };
+        let Some(entry) = guard.registry.get(id) else {
+            return false;
+        };
+        if offset_ms.is_finite() {
+            let clamped = offset_ms.clamp(0.0, MAX_OFFSET_MS);
+            entry
+                .shared
+                .offset_ms_bits
+                .store(clamped.to_bits(), Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Sets per-output volume percentage (`0..=100`) for `id`, returning `false` if `id` is unknown.
+    pub fn set_output_volume_pct(&self, id: OutputId, pct: f32) -> bool {
+        let Ok(guard) = self.control.lock() else {
+            return false;
+        };
+        let Some(entry) = guard.registry.get(id) else {
+            return false;
+        };
+        if pct.is_finite() {
+            let clamped = pct.clamp(0.0, 100.0);
+            entry
+                .shared
+                .vol_pct_bits
+                .store(clamped.to_bits(), Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Sets mute state for `id`, returning `false` if `id` is unknown.
+    pub fn set_output_muted(&self, id: OutputId, muted: bool) -> bool {
+        let Ok(guard) = self.control.lock() else {
+            return false;
+        };
+        let Some(entry) = guard.registry.get(id) else {
+            return false;
+        };
+        entry.shared.muted.store(muted, Ordering::Relaxed);
+        true
+    }
+
+    /// Adjusts delay offset in milliseconds by `delta_ms`, returning the new clamped offset.
+    pub fn adjust_output_offset_ms(&self, id: OutputId, delta_ms: f64) -> Option<f64> {
+        let guard = self.control.lock().ok()?;
+        let entry = guard.registry.get(id)?;
+        let cur = f64::from_bits(entry.shared.offset_ms_bits.load(Ordering::Relaxed));
+        let next = if delta_ms.is_finite() {
+            (cur + delta_ms).clamp(0.0, MAX_OFFSET_MS)
+        } else {
+            cur
+        };
+        entry
+            .shared
+            .offset_ms_bits
+            .store(next.to_bits(), Ordering::Relaxed);
+        Some(next)
+    }
+
+    /// Adjusts per-output volume percentage by `delta_pct`, returning the new clamped volume.
+    pub fn adjust_output_volume_pct(&self, id: OutputId, delta_pct: f32) -> Option<f32> {
+        let guard = self.control.lock().ok()?;
+        let entry = guard.registry.get(id)?;
+        let cur = f32::from_bits(entry.shared.vol_pct_bits.load(Ordering::Relaxed));
+        let next = if delta_pct.is_finite() {
+            (cur + delta_pct).clamp(0.0, 100.0)
+        } else {
+            cur
+        };
+        entry
+            .shared
+            .vol_pct_bits
+            .store(next.to_bits(), Ordering::Relaxed);
+        Some(next)
+    }
+
+    /// Toggles mute state for `id`, returning the new mute state.
+    pub fn toggle_output_mute(&self, id: OutputId) -> Option<bool> {
+        let guard = self.control.lock().ok()?;
+        let entry = guard.registry.get(id)?;
+        let prev = entry.shared.muted.fetch_xor(true, Ordering::Relaxed);
+        Some(!prev)
+    }
+
+    /// Updates the linear master gain (propagated immediately to all current and future outputs).
     pub fn set_master_gain(&self, linear_gain: f32, gain_db: Option<f32>) {
         let clamped = if linear_gain.is_finite() {
             linear_gain.max(0.0)
@@ -582,73 +852,136 @@ impl Engine {
             0.0
         };
         let bits = clamped.to_bits();
-        for s in &self.out_shared {
-            s.master_gain_bits.store(bits, Ordering::Relaxed);
-        }
+        self.master_gain_bits.store(bits, Ordering::Release);
         let db_val = gain_db.unwrap_or(f32::NAN);
         self.master_gain_db_bits
             .store(db_val.to_bits(), Ordering::Relaxed);
-    }
 
-    pub fn set_output_offset_ms(&self, idx: usize, offset_ms: f64) {
-        if let Some(s) = self.out_shared.get(idx) {
-            let clamped = offset_ms.clamp(0.0, MAX_OFFSET_MS);
-            s.offset_ms_bits.store(clamped.to_bits(), Ordering::Relaxed);
+        if let Ok(guard) = self.control.lock() {
+            for (_, _, entry) in guard.registry.iter() {
+                entry.shared.master_gain_bits.store(bits, Ordering::Relaxed);
+            }
         }
     }
 
-    pub fn adjust_output_offset_ms(&self, idx: usize, delta_ms: f64) -> Option<f64> {
-        let s = self.out_shared.get(idx)?;
-        let cur = f64::from_bits(s.offset_ms_bits.load(Ordering::Relaxed));
-        let next = (cur + delta_ms).clamp(0.0, MAX_OFFSET_MS);
-        s.offset_ms_bits.store(next.to_bits(), Ordering::Relaxed);
-        Some(next)
+    /// Injects (or replaces) a test tone summed onto the source audio stream.
+    pub fn play_test_tone(
+        &self,
+        target: TestToneTarget,
+        kind: ToneKind,
+        level_db: f32,
+        duration: Option<Duration>,
+    ) -> anyhow::Result<()> {
+        if !level_db.is_finite() {
+            anyhow::bail!("test tone level_db must be finite, got {level_db}");
+        }
+        if let ToneKind::Sine { freq_hz } = kind
+            && (!freq_hz.is_finite() || freq_hz <= 0.0)
+        {
+            anyhow::bail!("sine frequency must be finite and > 0 Hz, got {freq_hz}");
+        }
+
+        {
+            let mut guard = self
+                .control
+                .lock()
+                .map_err(|_| anyhow::anyhow!("engine control mutex poisoned"))?;
+            if self.is_stopped() {
+                anyhow::bail!("engine is stopped");
+            }
+            if let TestToneTarget::Output(id) = target
+                && guard
+                    .registry
+                    .get(id)
+                    .filter(|e| !e.removing)
+                    .is_none()
+            {
+                anyhow::bail!("unknown output id {}", id.0);
+            }
+
+            if matches!(duration, Some(d) if d.is_zero()) {
+                guard.test_tone.stop();
+                drop(guard);
+                self.send_source_cmd(SourceCmd::StopTestTone)?;
+                return Ok(());
+            }
+
+            self.send_source_cmd(SourceCmd::PlayTestTone {
+                target,
+                kind,
+                level_db,
+                duration,
+            })?;
+            guard.test_tone.start(
+                target,
+                qpc_seconds(),
+                duration.map(|d| d.as_secs_f64()),
+            );
+        }
+
+        Ok(())
     }
 
-    pub fn adjust_output_volume_pct(&self, idx: usize, delta_pct: f32) -> Option<f32> {
-        let s = self.out_shared.get(idx)?;
-        let cur = f32::from_bits(s.vol_pct_bits.load(Ordering::Relaxed));
-        let next = (cur + delta_pct).clamp(0.0, 100.0);
-        s.vol_pct_bits.store(next.to_bits(), Ordering::Relaxed);
-        Some(next)
+    /// Stops any active injected test tone.
+    pub fn stop_test_tone(&self) {
+        if let Ok(mut guard) = self.control.lock() {
+            guard.test_tone.stop();
+        }
+        let _ = self.send_source_cmd(SourceCmd::StopTestTone);
     }
 
-    pub fn toggle_output_mute(&self, idx: usize) -> Option<bool> {
-        let s = self.out_shared.get(idx)?;
-        let prev = s.muted.fetch_xor(true, Ordering::Relaxed);
-        Some(!prev)
-    }
-
+    /// Returns a coherent telemetry snapshot of the engine and all active outputs in insertion order.
     pub fn snapshot(&self) -> EngineSnapshot {
-        let elapsed_s = (qpc_seconds() - self.start_qpc).max(0.0);
+        let now = qpc_seconds();
+        let elapsed_s = (now - self.start_qpc).max(0.0);
         let db_raw = f32::from_bits(self.master_gain_db_bits.load(Ordering::Relaxed));
         let master_gain_db = db_raw.is_finite().then_some(db_raw);
+        let source_error = self.src_shared.error();
+        let stopped = self.is_stopped() || source_error.is_some();
 
-        let outputs: Vec<OutputSnapshot> = self
-            .out_shared
-            .iter()
-            .enumerate()
-            .map(|(index, s)| {
-                let fill_raw = f64::from_bits(s.fill_ms_bits.load(Ordering::Relaxed));
-                let filt_raw = f64::from_bits(s.filtered_fill_ms_bits.load(Ordering::Relaxed));
-                let clk_raw = f64::from_bits(s.clock_ppm_bits.load(Ordering::Relaxed));
-                let failed = s.failed.load(Ordering::Acquire);
-                OutputSnapshot {
-                    index,
-                    offset_ms: f64::from_bits(s.offset_ms_bits.load(Ordering::Relaxed)),
-                    vol_pct: f32::from_bits(s.vol_pct_bits.load(Ordering::Relaxed)),
-                    muted: s.muted.load(Ordering::Relaxed),
-                    fill_ms: (!failed && fill_raw.is_finite()).then_some(fill_raw),
-                    filtered_fill_ms: (!failed && filt_raw.is_finite()).then_some(filt_raw),
-                    corr_ppm: f64::from_bits(s.corr_ppm_bits.load(Ordering::Relaxed)),
-                    clock_ppm: clk_raw.is_finite().then_some(clk_raw),
-                    underruns: s.underruns.load(Ordering::Relaxed),
-                    overflows: s.overflows.load(Ordering::Relaxed),
-                    failed,
-                    error: if failed { s.error() } else { None },
-                }
-            })
-            .collect();
+        let (outputs, test_tone) = match self.control.lock() {
+            Ok(mut guard) => {
+                let test_tone = if stopped {
+                    guard.test_tone.stop();
+                    None
+                } else {
+                    guard.test_tone.active_at(now)
+                };
+                let outputs = guard
+                    .registry
+                    .iter()
+                    .map(|(id, _, entry)| {
+                        let s = &entry.shared;
+                        let state = s.state();
+                        let failed = state == OutputState::Failed;
+                        let fill_raw = f64::from_bits(s.fill_ms_bits.load(Ordering::Relaxed));
+                        let filt_raw =
+                            f64::from_bits(s.filtered_fill_ms_bits.load(Ordering::Relaxed));
+                        let clk_raw = f64::from_bits(s.clock_ppm_bits.load(Ordering::Relaxed));
+                        OutputSnapshot {
+                            id,
+                            device_id: entry.info.device_id.clone(),
+                            name: entry.info.name.clone(),
+                            state,
+                            offset_ms: f64::from_bits(s.offset_ms_bits.load(Ordering::Relaxed)),
+                            vol_pct: f32::from_bits(s.vol_pct_bits.load(Ordering::Relaxed)),
+                            muted: s.muted.load(Ordering::Relaxed),
+                            fill_ms: (!failed && fill_raw.is_finite()).then_some(fill_raw),
+                            filtered_fill_ms: (!failed && filt_raw.is_finite())
+                                .then_some(filt_raw),
+                            corr_ppm: f64::from_bits(s.corr_ppm_bits.load(Ordering::Relaxed)),
+                            clock_ppm: clk_raw.is_finite().then_some(clk_raw),
+                            underruns: s.underruns.load(Ordering::Relaxed),
+                            overflows: s.overflows.load(Ordering::Relaxed),
+                            failed,
+                            error: if failed { s.error() } else { None },
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                (outputs, test_tone)
+            }
+            Err(_) => (Vec::new(), None),
+        };
 
         let all_outputs_failed = !outputs.is_empty() && outputs.iter().all(|o| o.failed);
 
@@ -657,33 +990,118 @@ impl Engine {
             src_clock_ppm: self.src_shared.clock_ppm(),
             src_discontinuities: self.src_shared.discontinuities(),
             master_gain_db,
-            source_error: self.src_shared.error(),
+            source_error,
+            stopped,
             all_outputs_failed,
+            test_tone,
             outputs,
         }
     }
 
-    /// Signals stop, joins all worker threads, and returns the final snapshot.
+    /// Returns a clone of the shared stop flag.
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
+    /// Requests a smooth parallel stop (running outputs fade to 0 together before exiting).
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(guard) = self.control.lock() {
+            for (_, _, entry) in guard.registry.iter() {
+                entry.shared.fading_out.store(true, Ordering::Release);
+                if let Some(h) = &entry.handle {
+                    h.thread().unpark();
+                }
+            }
+        }
+        if let Some(h) = &self.source_thread {
+            h.thread().unpark();
+        }
+    }
+
+    /// Signals stop (with common fade-out), joins all worker threads, and returns the final snapshot.
     pub fn shutdown(mut self) -> anyhow::Result<EngineSnapshot> {
         self.stop();
+        self.join_all_threads();
+        Ok(self.snapshot())
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire) || self.src_shared.is_exited()
+    }
+
+    fn send_source_cmd(&self, cmd: SourceCmd) -> anyhow::Result<()> {
+        let tx = self
+            .cmd_tx
+            .lock()
+            .map_err(|_| anyhow::anyhow!("source command mutex poisoned"))?;
+        tx.send(cmd)
+            .map_err(|_| anyhow::anyhow!("source thread is not running"))
+    }
+
+    fn abort_and_join(mut self) {
+        self.abort_now.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+        if let Ok(guard) = self.control.lock() {
+            for (_, _, entry) in guard.registry.iter() {
+                entry.out_stop.store(true, Ordering::Release);
+                if let Some(h) = &entry.handle {
+                    h.thread().unpark();
+                }
+            }
+        }
+        if let Some(h) = &self.source_thread {
+            h.thread().unpark();
+        }
+        self.join_all_threads();
+    }
+
+    fn join_all_threads(&mut self) {
+        let handles: Vec<JoinHandle<()>> = if let Ok(mut guard) = self.control.lock() {
+            guard
+                .registry
+                .iter_mut()
+                .filter_map(|(_, _, entry)| entry.handle.take())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for h in handles {
+            let _ = h.join();
+        }
         if let Some(h) = self.source_thread.take() {
             let _ = h.join();
         }
-        for h in self.output_threads.drain(..) {
-            let _ = h.join();
-        }
-        Ok(self.snapshot())
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
         self.stop();
-        if let Some(h) = self.source_thread.take() {
-            let _ = h.join();
+        self.join_all_threads();
+    }
+}
+
+fn wait_init_with_stop<T>(
+    rx: &mpsc::Receiver<anyhow::Result<T>>,
+    stop: &AtomicBool,
+    timeout: Duration,
+) -> Result<anyhow::Result<T>, String> {
+    let deadline = qpc_seconds() + timeout.as_secs_f64();
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err("engine stopped during setup".to_string());
         }
-        for h in self.output_threads.drain(..) {
-            let _ = h.join();
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(v) => return Ok(v),
+            Err(RecvTimeoutError::Timeout) => {
+                if qpc_seconds() >= deadline {
+                    return Err(format!("timed out after {:.0} s", timeout.as_secs_f64()));
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("worker exited unexpectedly during setup".to_string());
+            }
         }
     }
 }
@@ -703,6 +1121,7 @@ mod tests {
         assert_eq!(spec.query, "Realtek");
         assert_eq!(spec.offset_ms, 0.0);
         assert_eq!(spec.vol_pct, 100.0);
+        assert!(!spec.muted);
     }
 
     #[test]
@@ -711,6 +1130,7 @@ mod tests {
         assert_eq!(spec.query, "Realtek");
         assert_eq!(spec.offset_ms, 120.0);
         assert_eq!(spec.vol_pct, 100.0);
+        assert!(!spec.muted);
     }
 
     #[test]
@@ -719,6 +1139,7 @@ mod tests {
         assert_eq!(spec.query, "Realtek");
         assert_eq!(spec.offset_ms, 0.0);
         assert_eq!(spec.vol_pct, 80.0);
+        assert!(!spec.muted);
     }
 
     #[test]
@@ -728,6 +1149,7 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(a.offset_ms, 120.0);
         assert_eq!(a.vol_pct, 80.0);
+        assert!(!a.muted);
     }
 
     #[test]
@@ -788,5 +1210,57 @@ mod tests {
             assert_eq!(in_used, needed_in);
             assert_eq!(out_prod, chunk_size);
         }
+    }
+
+    #[test]
+    fn engine_starts_with_zero_outputs_and_handles_unknown_ids() {
+        let engine = Engine::start(EngineConfig {
+            source: SourceConfig::Tone {
+                kind: ToneKind::Click,
+                level_db: -20.0,
+                rate_ppm: 0.0,
+            },
+            outputs: Vec::new(),
+            target_ms: 40.0,
+            buffer_ms: 20,
+            no_drift_correction: false,
+            silent: true,
+            initial_master_gain: 1.0,
+            initial_master_gain_db: None,
+            drift: DriftConfig::default(),
+        })
+        .unwrap();
+
+        assert!(engine.output_infos().is_empty());
+        let snap = engine.snapshot();
+        assert!(!snap.stopped);
+        assert!(!snap.all_outputs_failed);
+        assert_eq!(snap.test_tone, None);
+        assert!(snap.outputs.is_empty());
+
+        let unknown = OutputId(99);
+        assert!(!engine.set_output_offset_ms(unknown, 10.0));
+        assert!(!engine.set_output_volume_pct(unknown, 50.0));
+        assert!(!engine.set_output_muted(unknown, true));
+        assert_eq!(engine.adjust_output_offset_ms(unknown, 5.0), None);
+        assert_eq!(engine.adjust_output_volume_pct(unknown, 5.0), None);
+        assert_eq!(engine.toggle_output_mute(unknown), None);
+        assert!(engine.remove_output(unknown).is_err());
+        assert!(
+            engine
+                .play_test_tone(TestToneTarget::Output(unknown), ToneKind::Beep, -18.0, None)
+                .is_err()
+        );
+
+        engine
+            .play_test_tone(TestToneTarget::All, ToneKind::Beep, -18.0, None)
+            .unwrap();
+        assert_eq!(engine.snapshot().test_tone, Some(TestToneTarget::All));
+        engine.stop_test_tone();
+        assert_eq!(engine.snapshot().test_tone, None);
+
+        let final_snap = engine.shutdown().unwrap();
+        assert!(final_snap.stopped);
+        assert!(!final_snap.all_outputs_failed);
     }
 }

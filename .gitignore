@@ -2,3 +2,7 @@
 *.wav
 *.csv
 /proto-logs/
+node_modules/
+app/dist/
+app/.vite/
+

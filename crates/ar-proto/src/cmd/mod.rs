@@ -2,6 +2,7 @@ pub mod capture;
 pub mod default;
 pub mod devices;
 pub mod multi;
+pub mod router;
 pub mod tone;
 pub mod volume;
 

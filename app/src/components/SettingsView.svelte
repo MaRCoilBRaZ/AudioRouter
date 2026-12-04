@@ -1,0 +1,198 @@
+<script lang="ts">
+  import { EXTERNAL_URLS } from '../lib/format';
+  import type { AppInfo, CableStatus } from '../lib/types';
+
+  interface Props {
+    cable: CableStatus;
+    info: AppInfo | null;
+    onOpenConfigDir: () => void;
+    onOpenUrl: (url: string) => void;
+  }
+
+  let { cable, info, onOpenConfigDir, onOpenUrl }: Props = $props();
+</script>
+
+<section class="page" aria-labelledby="settings-title">
+  <h1 id="settings-title" class="page-title">Settings</h1>
+
+  <div class="sections">
+    <section class="card" aria-labelledby="sec-cable">
+      <h2 id="sec-cable" class="silk">VB-CABLE</h2>
+      <div class="row-between">
+        <div class="status-line">
+          <span
+            class="dot"
+            class:ready={cable === 'ready'}
+            class:missing={cable === 'missing'}
+            aria-hidden="true"
+          ></span>
+          <span>{cable === 'ready' ? 'Ready' : 'Missing'}</span>
+        </div>
+        <button
+          type="button"
+          class="outline-btn"
+          onclick={() => onOpenUrl(EXTERNAL_URLS.vbCable)}
+        >
+          Get VB-CABLE
+        </button>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="sec-windows">
+      <h2 id="sec-windows" class="silk">Windows output</h2>
+      <p class="body-copy">
+        While Listen Together is on, Windows plays into CABLE Input and Audio
+        Router sends that sound to your devices. When you turn it off, your
+        previous output comes back.
+      </p>
+    </section>
+
+    <section class="card" aria-labelledby="sec-data">
+      <h2 id="sec-data" class="silk">Data folder</h2>
+      <div class="row-between">
+        <code class="path-box">{info?.configDir ?? 'Loading…'}</code>
+        <button type="button" class="outline-btn" onclick={onOpenConfigDir}>
+          Open folder
+        </button>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="sec-about">
+      <h2 id="sec-about" class="silk">About</h2>
+      <div class="about-body">
+        <div class="about-line">Version {info?.version ?? '0.1.0'}</div>
+        <div class="about-note">Free software under GPL-3.0</div>
+        <div>
+          <button
+            type="button"
+            class="outline-btn"
+            onclick={() => onOpenUrl(EXTERNAL_URLS.github)}
+          >
+            GitHub repository
+          </button>
+        </div>
+      </div>
+    </section>
+  </div>
+</section>
+
+<style>
+  .page {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .page-title {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+
+  .sections {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .card h2 {
+    margin: 0;
+  }
+
+  .row-between {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .status-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+  }
+
+  .dot.ready {
+    background: var(--on);
+  }
+
+  .dot.missing {
+    background: var(--error);
+  }
+
+  .body-copy {
+    margin: 0;
+    font-size: 14px;
+    color: var(--silver);
+    line-height: 1.5;
+  }
+
+  .path-box {
+    flex: 1;
+    min-width: 0;
+    padding: 8px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--rule);
+    background: var(--sidebar);
+    color: var(--silver);
+    font-family: inherit;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+
+  .about-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .about-line {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .about-note {
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  .outline-btn {
+    height: 36px;
+    padding: 0 16px;
+    border-radius: 6px;
+    border: 1px solid var(--silver);
+    background: transparent;
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color var(--snap);
+  }
+
+  .outline-btn:hover {
+    background: var(--panel-2);
+  }
+</style>

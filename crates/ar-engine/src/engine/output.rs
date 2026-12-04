@@ -1,9 +1,9 @@
 //! Per-output render thread: adaptive resampling, smoothed gains, delay line, channel mapping, WASAPI write.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
-use std::thread::{self, Thread};
+use std::thread;
 use std::time::Duration;
 
 use ringbuf::HeapCons;
@@ -16,11 +16,21 @@ use wasapi::DeviceEnumerator;
 
 use crate::clock::{RateEstimator, qpc_seconds};
 use crate::devices::MixFormat;
+use crate::engine::OutputState;
 use crate::engine::drift::{DriftConfig, DriftController};
 use crate::engine::dsp::{DelayLine, SmoothedGain, StereoFifo, map_stereo_to_device};
 use crate::engine::source::SourceShared;
+use crate::engine::watchdog::StallWatchdog;
 use crate::stream::{self, RenderStream};
 use crate::{com, rt};
+
+const STATE_STARTING: u8 = 0;
+const STATE_RUNNING: u8 = 1;
+const STATE_FAILED: u8 = 2;
+
+const PREFILL_TIMEOUT_S: f64 = 5.0;
+const RENDER_STALL_TIMEOUT_S: f64 = 3.0;
+const STOP_FADEOUT_S: f64 = 0.045;
 
 /// Lock-free parameters and telemetry shared between an output render thread and control/source threads.
 pub struct OutputShared {
@@ -34,17 +44,24 @@ pub struct OutputShared {
     pub clock_ppm_bits: AtomicU64,
     pub underruns: AtomicU64,
     pub overflows: AtomicU64,
-    pub ready: AtomicBool,
-    pub failed: AtomicBool,
-    pub error: Mutex<Option<String>>,
+    state: AtomicU8,
+    pub fading_out: AtomicBool,
+    pub removed: AtomicBool,
+    pub exited: AtomicBool,
+    error: Mutex<Option<String>>,
 }
 
 impl OutputShared {
-    pub fn new(initial_offset_ms: f64, initial_vol_pct: f32, initial_master_gain: f32) -> Self {
+    pub fn new(
+        initial_offset_ms: f64,
+        initial_vol_pct: f32,
+        initial_muted: bool,
+        initial_master_gain: f32,
+    ) -> Self {
         Self {
             offset_ms_bits: AtomicU64::new(initial_offset_ms.to_bits()),
             vol_pct_bits: AtomicU32::new(initial_vol_pct.to_bits()),
-            muted: AtomicBool::new(false),
+            muted: AtomicBool::new(initial_muted),
             master_gain_bits: AtomicU32::new(initial_master_gain.to_bits()),
             fill_ms_bits: AtomicU64::new(f64::NAN.to_bits()),
             filtered_fill_ms_bits: AtomicU64::new(f64::NAN.to_bits()),
@@ -52,17 +69,43 @@ impl OutputShared {
             clock_ppm_bits: AtomicU64::new(f64::NAN.to_bits()),
             underruns: AtomicU64::new(0),
             overflows: AtomicU64::new(0),
-            ready: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
+            state: AtomicU8::new(STATE_STARTING),
+            fading_out: AtomicBool::new(false),
+            removed: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
             error: Mutex::new(None),
         }
+    }
+
+    pub fn state(&self) -> OutputState {
+        match self.state.load(Ordering::Acquire) {
+            STATE_RUNNING => OutputState::Running,
+            STATE_FAILED => OutputState::Failed,
+            _ => OutputState::Starting,
+        }
+    }
+
+    pub fn set_running(&self) {
+        self.state.store(STATE_RUNNING, Ordering::Release);
     }
 
     pub fn set_error(&self, msg: String) {
         if let Ok(mut guard) = self.error.lock() {
             *guard = Some(msg);
         }
-        self.failed.store(true, Ordering::Release);
+        self.state.store(STATE_FAILED, Ordering::Release);
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == STATE_FAILED
+    }
+
+    pub fn is_removed(&self) -> bool {
+        self.removed.load(Ordering::Acquire)
+    }
+
+    pub fn needs_fade_source(&self) -> bool {
+        self.state() == OutputState::Running && !self.exited.load(Ordering::Acquire)
     }
 
     pub fn error(&self) -> Option<String> {
@@ -86,14 +129,22 @@ pub struct OutputWorkerArgs {
     pub src_shared: Arc<SourceShared>,
     pub shared: Arc<OutputShared>,
     pub init_tx: SyncSender<anyhow::Result<OutputOpenedInfo>>,
-    pub start_gate: Arc<AtomicBool>,
+    pub out_stop: Arc<AtomicBool>,
     pub stop: Arc<AtomicBool>,
-    pub main_thread: Thread,
+    pub abort_now: Arc<AtomicBool>,
+}
+
+struct ExitGuard<'a>(&'a OutputShared);
+
+impl Drop for ExitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.exited.store(true, Ordering::Release);
+    }
 }
 
 pub fn run_output_worker(args: OutputWorkerArgs) {
-    let main_thread = args.main_thread.clone();
     let shared = Arc::clone(&args.shared);
+    let _exit_guard = ExitGuard(&shared);
 
     let res = run_output_inner(
         &args.device_id,
@@ -106,15 +157,13 @@ pub fn run_output_worker(args: OutputWorkerArgs) {
         &args.src_shared,
         &shared,
         args.init_tx,
-        &args.start_gate,
+        &args.out_stop,
         &args.stop,
-        &main_thread,
+        &args.abort_now,
     );
 
     if let Err(err) = res {
         shared.set_error(format!("{err:#}"));
-        shared.ready.store(true, Ordering::Release);
-        main_thread.unpark();
     }
 }
 
@@ -137,9 +186,9 @@ fn run_output_inner(
     src_shared: &SourceShared,
     shared: &OutputShared,
     init_tx: SyncSender<anyhow::Result<OutputOpenedInfo>>,
-    start_gate: &AtomicBool,
+    out_stop: &AtomicBool,
     stop: &AtomicBool,
-    main_thread: &Thread,
+    abort_now: &AtomicBool,
 ) -> anyhow::Result<()> {
     let stream = match open_render_on_thread(device_id, buffer_ms) {
         Ok(s) => s,
@@ -194,12 +243,8 @@ fn run_output_inner(
     let mut last_offset_ms = f64::from_bits(shared.offset_ms_bits.load(Ordering::Relaxed));
     let mut delay_line = DelayLine::new(fd, 1000.0, last_offset_ms);
 
-    let initial_vol = if shared.muted.load(Ordering::Relaxed) {
-        0.0
-    } else {
-        (f32::from_bits(shared.vol_pct_bits.load(Ordering::Relaxed)) / 100.0).clamp(0.0, 1.0)
-    };
-    let mut vol_smoother = SmoothedGain::new(fd, 0.010, initial_vol);
+    // Start volume gain at 0.0 for click-free fade-in to the requested level.
+    let mut vol_smoother = SmoothedGain::new(fd, 0.010, 0.0);
     let initial_master = f32::from_bits(shared.master_gain_bits.load(Ordering::Relaxed));
     let mut master_smoother = SmoothedGain::new(fd, 0.010, initial_master);
 
@@ -228,14 +273,36 @@ fn run_output_inner(
         format: stream.format,
         buffer_frames: stream.buffer_frames,
     }));
-    shared.ready.store(true, Ordering::Release);
-    main_thread.unpark();
 
-    while !start_gate.load(Ordering::Acquire) {
-        if stop.load(Ordering::Acquire) {
+    // Wait in `Starting` state until this output's own ring holds `target_ms` of source audio.
+    let target_frames = ((drift_cfg.target_ms / 1000.0) * f64::from(src_fs))
+        .ceil()
+        .max(1.0) as usize;
+    let prefill_deadline = qpc_seconds() + PREFILL_TIMEOUT_S;
+    loop {
+        if out_stop.load(Ordering::Acquire)
+            || stop.load(Ordering::Acquire)
+            || abort_now.load(Ordering::Acquire)
+        {
             return Ok(());
         }
-        thread::park_timeout(Duration::from_millis(5));
+        if cons.occupied_len() / 2 >= target_frames {
+            break;
+        }
+        if qpc_seconds() > prefill_deadline {
+            anyhow::bail!(
+                "timed out waiting for ring prefill ({target_frames} frames / {:.1} ms)",
+                drift_cfg.target_ms
+            );
+        }
+        thread::park_timeout(Duration::from_millis(2));
+    }
+
+    if out_stop.load(Ordering::Acquire)
+        || stop.load(Ordering::Acquire)
+        || abort_now.load(Ordering::Acquire)
+    {
+        return Ok(());
     }
 
     let res = (|| -> anyhow::Result<()> {
@@ -251,18 +318,47 @@ fn run_output_inner(
         }
 
         stream.start()?;
-        let mut last_ctrl_qpc = qpc_seconds();
-        let mut last_clock_qpc = last_ctrl_qpc - 0.100;
-        let mut current_corr_ppm = 0.0_f64;
+        shared.set_running();
 
-        while !stop.load(Ordering::Relaxed) {
+        let start_qpc = qpc_seconds();
+        let mut last_ctrl_qpc = start_qpc;
+        let mut last_clock_qpc = start_qpc - 0.100;
+        let mut current_corr_ppm = 0.0_f64;
+        let mut watchdog = StallWatchdog::new(RENDER_STALL_TIMEOUT_S, start_qpc);
+        let mut fade_deadline_qpc: Option<f64> = None;
+
+        loop {
+            if out_stop.load(Ordering::Acquire) || abort_now.load(Ordering::Acquire) {
+                break;
+            }
+            if stop.load(Ordering::Acquire) {
+                shared.fading_out.store(true, Ordering::Release);
+                let now = qpc_seconds();
+                let deadline = *fade_deadline_qpc.get_or_insert(now + STOP_FADEOUT_S);
+                if now >= deadline {
+                    break;
+                }
+            }
+
             let _ = stream.wait_event(50)?;
-            if stop.load(Ordering::Relaxed) {
+
+            if out_stop.load(Ordering::Acquire) || abort_now.load(Ordering::Acquire) {
+                break;
+            }
+            if let Some(deadline) = fade_deadline_qpc
+                && qpc_seconds() >= deadline
+            {
                 break;
             }
 
             let avail = stream.available_frames()? as usize;
             if avail == 0 {
+                if fade_deadline_qpc.is_none()
+                    && !shared.fading_out.load(Ordering::Acquire)
+                    && watchdog.is_stalled(qpc_seconds())
+                {
+                    anyhow::bail!("render stalled");
+                }
                 continue;
             }
             let avail = avail.min(buffer_frames);
@@ -273,9 +369,11 @@ fn run_output_inner(
                 delay_line.set_offset_ms(target_offset_ms);
                 last_offset_ms = target_offset_ms;
             }
+            let fading =
+                shared.fading_out.load(Ordering::Acquire) || stop.load(Ordering::Acquire);
             let muted = shared.muted.load(Ordering::Relaxed);
             let vol_pct = f32::from_bits(shared.vol_pct_bits.load(Ordering::Relaxed));
-            vol_smoother.set_target(if muted {
+            vol_smoother.set_target(if fading || muted {
                 0.0
             } else {
                 (vol_pct / 100.0).clamp(0.0, 1.0)
@@ -330,7 +428,9 @@ fn run_output_inner(
             let stereo_slice = &mut wasapi_stereo[..avail * 2];
             let popped_frames = device_fifo.pop_interleaved(stereo_slice);
             if popped_frames < avail {
-                shared.underruns.fetch_add(1, Ordering::Relaxed);
+                if !fading {
+                    shared.underruns.fetch_add(1, Ordering::Relaxed);
+                }
                 stereo_slice[popped_frames * 2..].fill(0.0);
             }
 
@@ -342,8 +442,23 @@ fn run_output_inner(
             }
             stream.write_f32(out_slice)?;
 
-            // Update fill estimate and PI controller once per render event.
             let now = qpc_seconds();
+            watchdog.mark_progress(now);
+
+            if let Some(deadline) = fade_deadline_qpc
+                && now >= deadline
+            {
+                break;
+            }
+            if fading
+                && src_shared.is_exited()
+                && cons.occupied_len() / 2 < resampler.input_frames_next()
+                && device_fifo.len_frames() == 0
+            {
+                break;
+            }
+
+            // Update fill estimate and PI controller once per render event.
             let (ring_frames, pushed_total, push_qpc, pkt_frames) =
                 src_shared.snapshot_for_consumer(&cons);
             let extra_frames = if pushed_total > 0 && pkt_frames > 0 {

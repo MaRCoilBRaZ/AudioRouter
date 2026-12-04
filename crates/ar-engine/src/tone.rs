@@ -1,6 +1,11 @@
-//! Deterministic test tone generators (sine, click, beep).
+//! Deterministic test tone generators (sine, click, beep) and standalone device test playback.
 
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::devices::{Dir, find_device};
+use crate::{com, rt, stream};
 
 /// Supported test tone waveforms.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,6 +74,152 @@ impl ToneGen {
         for frame in out.chunks_mut(channels) {
             let s = self.next_sample();
             frame.fill(s);
+        }
+    }
+}
+
+/// Initializes COM MTA, opens a shared-mode render stream on `device_query`, plays the
+/// test tone for `duration` (or until `stop` becomes `true`) with a ~10 ms fade-out,
+/// and closes the stream cleanly.
+pub fn play_on_device(
+    device_query: &str,
+    kind: ToneKind,
+    level_db: f32,
+    duration: Duration,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    if !level_db.is_finite() {
+        anyhow::bail!("test tone level_db must be finite, got {level_db}");
+    }
+    if let ToneKind::Sine { freq_hz } = kind
+        && (!freq_hz.is_finite() || freq_hz <= 0.0)
+    {
+        anyhow::bail!("sine frequency must be finite and > 0 Hz, got {freq_hz}");
+    }
+
+    com::init_mta()?;
+    let dev = find_device(Dir::Render, device_query)?;
+    let stream = stream::open_render_f32(&dev, 20)?;
+
+    if duration.is_zero() || stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
+    let sr = stream.format.sample_rate;
+    let channels = stream.format.channels as usize;
+    let _mmcss = rt::boost_current_thread();
+
+    let target_frames = (duration.as_secs_f64() * f64::from(sr)).round().max(1.0) as u64;
+    let fade_frames = ((0.010 * f64::from(sr)).round() as usize)
+        .max(1)
+        .min(target_frames as usize);
+    let fade_start_frame = target_frames - fade_frames as u64;
+    let drain_silence_target = (stream.buffer_frames as usize).max(1);
+
+    let mut state = DeviceToneState {
+        tone: ToneGen::new(kind, sr, level_db),
+        channels,
+        fade_frames,
+        fade_start_frame,
+        tone_frames_written: 0,
+        fading: false,
+        fade_pos: 0,
+        silence_written_after_fade: 0,
+    };
+    let mut buf = vec![0.0_f32; (stream.buffer_frames as usize).max(1) * channels];
+
+    let initial = stream.available_frames()? as usize;
+    if initial > 0 {
+        let len = initial * channels;
+        if buf.len() < len {
+            buf.resize(len, 0.0);
+        }
+        state.fill_chunk(&mut buf[..len], initial, stop.load(Ordering::Acquire));
+        stream.write_f32(&buf[..len])?;
+    }
+
+    stream.start()?;
+
+    let mut drain_deadline: Option<Instant> = None;
+    let res = (|| -> anyhow::Result<()> {
+        while state.silence_written_after_fade < drain_silence_target {
+            if let Some(deadline) = drain_deadline
+                && Instant::now() >= deadline
+            {
+                break;
+            }
+            let _ = stream.wait_event(50)?;
+            let avail = stream.available_frames()? as usize;
+            if avail == 0 {
+                if state.fade_done() && drain_deadline.is_none() {
+                    drain_deadline = Some(Instant::now() + Duration::from_millis(120));
+                }
+                continue;
+            }
+            let len = avail * channels;
+            if buf.len() < len {
+                buf.resize(len, 0.0);
+            }
+            state.fill_chunk(&mut buf[..len], avail, stop.load(Ordering::Acquire));
+            stream.write_f32(&buf[..len])?;
+            if state.fade_done() && drain_deadline.is_none() {
+                drain_deadline = Some(Instant::now() + Duration::from_millis(120));
+            }
+        }
+        Ok(())
+    })();
+
+    let _ = stream.stop();
+    res
+}
+
+struct DeviceToneState {
+    tone: ToneGen,
+    channels: usize,
+    fade_frames: usize,
+    fade_start_frame: u64,
+    tone_frames_written: u64,
+    fading: bool,
+    fade_pos: usize,
+    silence_written_after_fade: usize,
+}
+
+impl DeviceToneState {
+    fn fade_done(&self) -> bool {
+        self.fading && self.fade_pos >= self.fade_frames
+    }
+
+    fn fill_chunk(&mut self, out: &mut [f32], frames: usize, stop_now: bool) {
+        if !self.fading && stop_now {
+            self.fading = true;
+            self.fade_pos = if self.tone_frames_written >= self.fade_start_frame {
+                (self.tone_frames_written - self.fade_start_frame) as usize
+            } else {
+                0
+            };
+        }
+
+        for frame_idx in 0..frames {
+            if !self.fading && self.tone_frames_written >= self.fade_start_frame {
+                self.fading = true;
+                self.fade_pos = 0;
+            }
+
+            let sample = if !self.fading {
+                self.tone_frames_written += 1;
+                self.tone.next_sample()
+            } else if self.fade_pos < self.fade_frames {
+                let gain = (self.fade_frames - 1 - self.fade_pos) as f32 / (self.fade_frames as f32);
+                self.fade_pos += 1;
+                self.tone_frames_written += 1;
+                self.tone.next_sample() * gain
+            } else {
+                self.silence_written_after_fade += 1;
+                0.0
+            };
+
+            let start = frame_idx * self.channels;
+            out[start..start + self.channels].fill(sample);
         }
     }
 }
