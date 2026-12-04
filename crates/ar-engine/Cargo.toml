@@ -1,0 +1,27 @@
+[package]
+name = "ar-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ringbuf.workspace = true
+rubato.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasapi.workspace = true
+windows-core.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+]

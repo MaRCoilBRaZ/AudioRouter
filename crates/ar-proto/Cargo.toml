@@ -1,0 +1,17 @@
+[package]
+name = "ar-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ar-proto"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+ar-engine = { path = "../ar-engine" }
+clap.workspace = true
+crossterm.workspace = true
+ctrlc.workspace = true
+hound.workspace = true

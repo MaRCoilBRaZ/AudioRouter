@@ -1,0 +1,46 @@
+use clap::{Parser, Subcommand};
+
+mod cmd;
+
+#[derive(Parser)]
+#[command(
+    name = "ar-proto",
+    about = "Audio Router Phase 0 WASAPI & endpoint validation CLI"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// List audio render and capture endpoints
+    Devices(cmd::devices::DevicesArgs),
+    /// Generate and play a test tone on a render endpoint
+    Tone(cmd::tone::ToneArgs),
+    /// Capture audio from an input endpoint with metering and clock drift estimation
+    Capture(cmd::capture::CaptureArgs),
+    /// Inspect, switch, backup, restore, or test default Windows render endpoints
+    Default(cmd::default::DefaultArgs),
+    /// Inspect, set, mute, watch, or simulate key presses for endpoint volume
+    Volume(cmd::volume::VolumeArgs),
+    /// Route one source simultaneously to 1..10 output devices with drift correction
+    Multi(cmd::multi::MultiArgs),
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let res = match cli.command {
+        Commands::Devices(args) => cmd::devices::run(args),
+        Commands::Tone(args) => cmd::tone::run(args),
+        Commands::Capture(args) => cmd::capture::run(args),
+        Commands::Default(args) => cmd::default::run(args),
+        Commands::Volume(args) => cmd::volume::run(args),
+        Commands::Multi(args) => cmd::multi::run(args),
+    };
+
+    if let Err(err) = res {
+        eprintln!("Error: {err:#}");
+        std::process::exit(1);
+    }
+}
