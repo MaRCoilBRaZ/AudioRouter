@@ -37,6 +37,8 @@ export interface DeviceView {
   error: string | null;
   sampleRate: number | null;
   testing: boolean;
+  /** Battery level Windows reports for the physical device (Bluetooth), if any. */
+  batteryPct: number | null;
 }
 
 export interface AvailableDevice {

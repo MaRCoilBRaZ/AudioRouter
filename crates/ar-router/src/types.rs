@@ -92,6 +92,8 @@ pub struct DeviceView {
     pub error: Option<String>,
     pub sample_rate: Option<u32>,
     pub testing: bool,
+    /// Battery level reported by Windows for the physical device (Bluetooth), if any.
+    pub battery_pct: Option<u8>,
 }
 
 /// Active non-saved, non-CABLE render endpoint available to add.

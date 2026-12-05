@@ -1,6 +1,7 @@
 <script lang="ts">
   import { clamp, deviceKindLabel, formatSampleRate } from '../lib/format';
   import type { DeviceView } from '../lib/types';
+  import BatteryLevel from './BatteryLevel.svelte';
   import Icon from './Icon.svelte';
   import JackBadge from './JackBadge.svelte';
   import SpeakerIcon from './SpeakerIcon.svelte';
@@ -129,6 +130,9 @@
         {statusInfo.text}
       </span>
     </div>
+    {#if device.batteryPct !== null && !isDisconnected}
+      <div class="dev-battery"><BatteryLevel pct={device.batteryPct} /></div>
+    {/if}
   </div>
 
   {#if confirmingRemove}
@@ -314,6 +318,13 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
+  }
+
+  /* Battery sits on its own line under the status note (user's choice). */
+  .dev-battery {
+    display: flex;
+    font-size: 13px;
+    line-height: 1.25;
   }
 
   .meta-rate {

@@ -55,6 +55,7 @@ function baseDevices(playing: boolean): DeviceView[] {
       error: null,
       sampleRate: 192000,
       testing: false,
+      batteryPct: null,
     },
     {
       id: 'dev-bt',
@@ -69,6 +70,7 @@ function baseDevices(playing: boolean): DeviceView[] {
       error: null,
       sampleRate: 48000,
       testing: false,
+      batteryPct: 72,
     },
     {
       id: 'dev-dualsense',
@@ -83,6 +85,7 @@ function baseDevices(playing: boolean): DeviceView[] {
       error: null,
       sampleRate: null,
       testing: false,
+      batteryPct: null,
     },
   ];
 }
@@ -102,6 +105,7 @@ function manyDevices(): DeviceView[] {
       error: null,
       sampleRate: 192000,
       testing: false,
+      batteryPct: null,
     },
     {
       id: 'many-2',
@@ -116,6 +120,7 @@ function manyDevices(): DeviceView[] {
       error: null,
       sampleRate: 48000,
       testing: false,
+      batteryPct: 14,
     },
     {
       id: 'many-3',
@@ -130,6 +135,7 @@ function manyDevices(): DeviceView[] {
       error: null,
       sampleRate: 96000,
       testing: false,
+      batteryPct: null,
     },
     {
       id: 'many-4',
@@ -144,6 +150,7 @@ function manyDevices(): DeviceView[] {
       error: null,
       sampleRate: 48000,
       testing: false,
+      batteryPct: null,
     },
     {
       id: 'many-5',
@@ -158,6 +165,7 @@ function manyDevices(): DeviceView[] {
       error: null,
       sampleRate: 48000,
       testing: false,
+      batteryPct: null,
     },
     {
       id: 'many-6',
@@ -172,6 +180,7 @@ function manyDevices(): DeviceView[] {
       error: null,
       sampleRate: null,
       testing: false,
+      batteryPct: null,
     },
     {
       id: 'many-7',
@@ -186,6 +195,7 @@ function manyDevices(): DeviceView[] {
       error: null,
       sampleRate: 48000,
       testing: false,
+      batteryPct: null,
     },
     {
       id: 'many-8',
@@ -200,6 +210,7 @@ function manyDevices(): DeviceView[] {
       error: null,
       sampleRate: 44100,
       testing: false,
+      batteryPct: 45,
     },
   ];
 }
@@ -467,6 +478,7 @@ export function createMockApi() {
         error: null,
         sampleRate: 48000,
         testing: false,
+        batteryPct: null,
       });
       emit();
     },

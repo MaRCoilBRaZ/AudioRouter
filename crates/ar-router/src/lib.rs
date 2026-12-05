@@ -1,5 +1,6 @@
 //! High-level Audio Router orchestration service sitting between `ar-engine` and UI/CLI callers.
 
+mod battery;
 mod config;
 mod logger;
 mod logic;
@@ -262,6 +263,7 @@ mod tests {
                 error: None,
                 sample_rate: Some(48_000),
                 testing: false,
+                battery_pct: Some(70),
             }],
             available: vec![AvailableDevice {
                 id: "dev-2".to_string(),

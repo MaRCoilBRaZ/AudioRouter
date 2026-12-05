@@ -40,6 +40,8 @@ const FAST_ENGINE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const DEFAULT_STEAL_DEBOUNCE: Duration = Duration::from_millis(300);
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const TELEMETRY_LOG_INTERVAL: Duration = Duration::from_secs(60);
+/// How often battery levels are re-read (Windows itself updates them rarely).
+const BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 const SOURCE_RESET_RUNNING_MS: u64 = 10_000;
 const TEST_TONE_DURATION: Duration = Duration::from_secs(2);
@@ -136,6 +138,11 @@ struct ServiceRuntime {
     device_eps: HashMap<String, EndpointVolume>,
     /// Last Windows volume read for each device in `device_eps` (`0..=100`).
     device_win_vol: HashMap<String, f32>,
+    /// PnP node carrying the battery level, per connected saved device (`None`: none found yet).
+    battery_nodes: HashMap<String, Option<String>>,
+    /// Last battery level read per device (`0..=100`).
+    device_battery: HashMap<String, u8>,
+    next_battery_poll: Instant,
     last_engine_gain: Option<(f32, f32)>,
 
     engine: Option<Engine>,
@@ -350,6 +357,9 @@ impl ServiceRuntime {
             master_view: placeholder.master.clone(),
             device_eps: HashMap::new(),
             device_win_vol: HashMap::new(),
+            battery_nodes: HashMap::new(),
+            device_battery: HashMap::new(),
+            next_battery_poll: now,
             last_engine_gain: None,
             engine: None,
             metronome: false,
@@ -475,6 +485,11 @@ impl ServiceRuntime {
             self.poll_master_volume();
             self.poll_device_volumes();
             self.next_master_poll = now + MASTER_POLL_INTERVAL;
+        }
+
+        if now >= self.next_battery_poll {
+            self.poll_batteries();
+            self.next_battery_poll = now + BATTERY_POLL_INTERVAL;
         }
 
         if let Some(pending) = &self.pending_default_restore
@@ -782,6 +797,22 @@ impl ServiceRuntime {
             self.sync_internal_volume(&id);
         }
 
+        // Battery tracking follows the same set of saved, connected devices.
+        self.battery_nodes.retain(|id, _| wanted.contains(id));
+        self.device_battery.retain(|id, _| wanted.contains(id));
+        let new_battery_ids: Vec<String> = wanted
+            .iter()
+            .filter(|id| !self.battery_nodes.contains_key(*id))
+            .cloned()
+            .collect();
+        if !new_battery_ids.is_empty() {
+            for id in new_battery_ids {
+                self.battery_nodes.insert(id, None);
+            }
+            // Look for the new devices' battery soon, not 30 s from now.
+            self.next_battery_poll = Instant::now();
+        }
+
         for id in wanted {
             if self.device_eps.contains_key(&id) {
                 continue;
@@ -816,6 +847,39 @@ impl ServiceRuntime {
             self.device_eps.remove(&id);
             self.device_win_vol.remove(&id);
             self.sync_internal_volume(&id);
+        }
+    }
+
+    /// Re-reads battery levels; looks again for devices whose battery node was not found yet
+    /// (Bluetooth nodes can appear a little after the audio endpoint).
+    fn poll_batteries(&mut self) {
+        let ids: Vec<String> = self.battery_nodes.keys().cloned().collect();
+        for id in ids {
+            let known = self.battery_nodes.get(&id).cloned().flatten();
+            let node = match known {
+                Some(n) => Some(n),
+                None => {
+                    let found = crate::battery::find_battery_node(&id);
+                    if let Some(n) = &found {
+                        self.logger
+                            .info(&format!("Battery level found for {id} on {n}"));
+                    }
+                    self.battery_nodes.insert(id.clone(), found.clone());
+                    found
+                }
+            };
+            match node.as_deref().and_then(crate::battery::read_battery) {
+                Some(pct) => {
+                    self.device_battery.insert(id, pct);
+                }
+                None => {
+                    self.device_battery.remove(&id);
+                    // The node vanished or stopped reporting: search again next time.
+                    if node.is_some() {
+                        self.battery_nodes.insert(id, None);
+                    }
+                }
+            }
         }
     }
 
@@ -1754,6 +1818,8 @@ impl ServiceRuntime {
 
         self.device_eps.remove(device_id);
         self.device_win_vol.remove(device_id);
+        self.battery_nodes.remove(device_id);
+        self.device_battery.remove(device_id);
         self.mark_config_dirty();
         self.logger
             .info(&format!("Device removed: {} ({})", removed.name, removed.id));
@@ -2120,6 +2186,7 @@ impl ServiceRuntime {
             if let Some(pct) = self.device_win_vol.get(&view.id) {
                 view.volume_pct = *pct;
             }
+            view.battery_pct = self.device_battery.get(&view.id).copied();
         }
 
         let metronome = snap

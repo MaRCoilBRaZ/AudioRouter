@@ -412,6 +412,7 @@ pub fn compute_device_views_and_counters(
             error,
             sample_rate,
             testing,
+            battery_pct: None,
         });
     }
 
