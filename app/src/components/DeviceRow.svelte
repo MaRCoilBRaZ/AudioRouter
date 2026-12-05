@@ -1,14 +1,10 @@
 <script lang="ts">
-  import {
-    clamp,
-    createThrottledSender,
-    deviceKindLabel,
-    formatSampleRate,
-  } from '../lib/format';
+  import { clamp, deviceKindLabel, formatSampleRate } from '../lib/format';
   import type { DeviceView } from '../lib/types';
   import Icon from './Icon.svelte';
   import JackBadge from './JackBadge.svelte';
   import SpeakerIcon from './SpeakerIcon.svelte';
+  import VolumeControl from './VolumeControl.svelte';
 
   interface Props {
     device: DeviceView;
@@ -32,30 +28,14 @@
     onRemove,
   }: Props = $props();
 
-  let draggingVol = $state(false);
-  let localVol = $state(0);
   let editingOffset = $state(false);
   let offsetText = $state('0');
   let confirmingRemove = $state(false);
-
-  const volSender = createThrottledSender<number>((val) => {
-    onVolume(device.id, val);
-  }, 50);
-
-  $effect(() => {
-    if (!draggingVol) {
-      localVol = Math.round(device.volumePct);
-    }
-  });
 
   $effect(() => {
     if (!editingOffset) {
       offsetText = String(Math.round(device.offsetMs));
     }
-  });
-
-  $effect(() => {
-    return () => volSender.cancel();
   });
 
   const isDisconnected = $derived(
@@ -88,20 +68,6 @@
         };
     }
   });
-
-  function handleVolInput(e: Event) {
-    const val = clamp(Number((e.currentTarget as HTMLInputElement).value), 0, 100);
-    draggingVol = true;
-    localVol = val;
-    volSender.push(val);
-  }
-
-  function handleVolCommit(e: Event) {
-    const val = clamp(Number((e.currentTarget as HTMLInputElement).value), 0, 100);
-    localVol = val;
-    volSender.flush(val);
-    draggingVol = false;
-  }
 
   function stepOffset(delta: number, e: MouseEvent) {
     const step = e.shiftKey ? 1 : 10;
@@ -194,17 +160,12 @@
     </div>
   {:else}
     <div class="vol-cell">
-      <input
-        type="range"
-        min="0"
-        max="100"
-        step="1"
-        value={localVol}
-        aria-label="{device.name} volume"
-        oninput={handleVolInput}
-        onchange={handleVolCommit}
+      <VolumeControl
+        value={device.volumePct}
+        name={device.name}
+        dim={isDisconnected}
+        onChange={(pct) => onVolume(device.id, pct)}
       />
-      <span class="vol-num">{localVol}%</span>
     </div>
 
     <div class="off-cell">
@@ -386,28 +347,7 @@
   }
 
   .vol-cell {
-    display: flex;
-    align-items: center;
-    gap: 8px;
     min-width: 0;
-  }
-
-  .vol-cell input[type='range'] {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .vol-num {
-    font-size: 13px;
-    font-weight: 600;
-    width: 38px;
-    flex-shrink: 0;
-    text-align: right;
-    color: var(--ink);
-  }
-
-  .row.dim .vol-num {
-    color: var(--muted);
   }
 
   .off-cell {
@@ -670,10 +610,6 @@
 
     .meta-rate {
       display: none;
-    }
-
-    .vol-cell {
-      gap: 4px;
     }
 
     .step-btn {

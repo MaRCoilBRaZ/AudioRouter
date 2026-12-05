@@ -403,7 +403,7 @@
   }
 
   .devices-board {
-    --device-cols: 44px minmax(0, 1fr) 152px 126px 98px 42px 28px;
+    --device-cols: 44px minmax(0, 1fr) 236px 126px 98px 42px 28px;
     flex: 1;
     min-height: 0;
     overflow-y: auto;
@@ -493,7 +493,7 @@
     }
 
     .devices-board {
-      --device-cols: 44px minmax(0, 1fr) 122px 114px 88px 40px 28px;
+      --device-cols: 44px minmax(0, 1fr) 180px 114px 88px 40px 28px;
     }
 
     .cols {

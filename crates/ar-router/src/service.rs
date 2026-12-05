@@ -130,6 +130,12 @@ struct ServiceRuntime {
 
     master_ep: Option<(String, EndpointVolume)>,
     master_view: MasterView,
+    /// Windows endpoint volume handles of saved, connected devices (keyed by device ID).
+    /// When a handle exists the card slider drives the Windows volume and the engine
+    /// plays that output at 100%; mute always stays internal to the app.
+    device_eps: HashMap<String, EndpointVolume>,
+    /// Last Windows volume read for each device in `device_eps` (`0..=100`).
+    device_win_vol: HashMap<String, f32>,
     last_engine_gain: Option<(f32, f32)>,
 
     engine: Option<Engine>,
@@ -342,6 +348,8 @@ impl ServiceRuntime {
             cable_status: CableStatus::Missing,
             master_ep: None,
             master_view: placeholder.master.clone(),
+            device_eps: HashMap::new(),
+            device_win_vol: HashMap::new(),
             last_engine_gain: None,
             engine: None,
             metronome: false,
@@ -374,6 +382,7 @@ impl ServiceRuntime {
 
         rt.refresh_devices();
         rt.poll_master_volume();
+        rt.poll_device_volumes();
 
         if rt.opts.manage_default_device {
             rt.recover_from_crash_if_needed();
@@ -464,6 +473,7 @@ impl ServiceRuntime {
 
         if now >= self.next_master_poll {
             self.poll_master_volume();
+            self.poll_device_volumes();
             self.next_master_poll = now + MASTER_POLL_INTERVAL;
         }
 
@@ -588,6 +598,7 @@ impl ServiceRuntime {
             WinNotification::DevicesChanged => {
                 self.refresh_devices();
                 self.poll_master_volume();
+                self.poll_device_volumes();
                 if self.phase == Phase::On {
                     self.tick_on_phase();
                 } else if self.phase == Phase::Off {
@@ -739,6 +750,95 @@ impl ServiceRuntime {
             None => {
                 self.master_ep = None;
             }
+        }
+
+        self.rebind_device_endpoints();
+    }
+
+    /// Binds Windows endpoint volume handles for saved, connected, non-CABLE devices and
+    /// drops handles of devices that are gone or no longer saved.
+    fn rebind_device_endpoints(&mut self) {
+        let wanted: HashSet<String> = self
+            .config
+            .devices
+            .iter()
+            .filter(|d| {
+                self.active_render
+                    .iter()
+                    .any(|a| a.id == d.id && !a.is_cable)
+            })
+            .map(|d| d.id.clone())
+            .collect();
+
+        let stale: Vec<String> = self
+            .device_eps
+            .keys()
+            .filter(|id| !wanted.contains(*id))
+            .cloned()
+            .collect();
+        for id in stale {
+            self.device_eps.remove(&id);
+            self.device_win_vol.remove(&id);
+            self.sync_internal_volume(&id);
+        }
+
+        for id in wanted {
+            if self.device_eps.contains_key(&id) {
+                continue;
+            }
+            match find_device(Dir::Render, &id).and_then(|dev| EndpointVolume::for_device(&dev)) {
+                Ok(ep) => {
+                    self.device_eps.insert(id.clone(), ep);
+                    self.sync_internal_volume(&id);
+                }
+                Err(err) => {
+                    self.logger.warn(&format!(
+                        "No Windows volume control for {id}, using the app volume: {err:#}"
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Reads the Windows volume of every bound device; drops handles that stop working.
+    fn poll_device_volumes(&mut self) {
+        let mut broken = Vec::new();
+        for (id, ep) in &self.device_eps {
+            match ep.scalar() {
+                Ok(v) if v.is_finite() => {
+                    let pct = normalize_zero_f32((v * 100.0).clamp(0.0, 100.0));
+                    self.device_win_vol.insert(id.clone(), pct);
+                }
+                _ => broken.push(id.clone()),
+            }
+        }
+        for id in broken {
+            self.device_eps.remove(&id);
+            self.device_win_vol.remove(&id);
+            self.sync_internal_volume(&id);
+        }
+    }
+
+    /// Internal (engine) volume for a device: 100% when Windows volume is in charge,
+    /// otherwise the app's own saved volume as a fallback.
+    fn internal_volume_pct(&self, device_id: &str) -> f32 {
+        if self.device_eps.contains_key(device_id) {
+            100.0
+        } else {
+            self.config
+                .devices
+                .iter()
+                .find(|d| d.id == device_id)
+                .map_or(100.0, |d| d.volume_pct)
+        }
+    }
+
+    /// Pushes the current internal volume of a device to its engine output, if any.
+    fn sync_internal_volume(&self, device_id: &str) {
+        if let Some(out_id) = self.find_engine_output_id(device_id)
+            && let Some(eng) = &self.engine
+        {
+            eng.set_output_volume_pct(out_id, self.internal_volume_pct(device_id));
         }
     }
 
@@ -1478,7 +1578,7 @@ impl ServiceRuntime {
             .map(|d| DesiredOutput {
                 device_id: d.id.clone(),
                 name: d.name.clone(),
-                volume_pct: d.volume_pct,
+                volume_pct: self.internal_volume_pct(&d.id),
                 muted: d.muted,
                 offset_ms: d.offset_ms,
             })
@@ -1619,6 +1719,8 @@ impl ServiceRuntime {
         });
         let added_name = dev.name.clone();
         self.mark_config_dirty();
+        self.rebind_device_endpoints();
+        self.poll_device_volumes();
         self.logger
             .info(&format!("Device saved: {added_name} ({device_id})"));
 
@@ -1650,6 +1752,8 @@ impl ServiceRuntime {
             let _ = eng.remove_output(out_id);
         }
 
+        self.device_eps.remove(device_id);
+        self.device_win_vol.remove(device_id);
         self.mark_config_dirty();
         self.logger
             .info(&format!("Device removed: {} ({})", removed.name, removed.id));
@@ -1686,6 +1790,19 @@ impl ServiceRuntime {
             return;
         }
         let clamped = pct.clamp(0.0, 100.0);
+        if let Some(ep) = self.device_eps.get(device_id) {
+            // Windows volume is in charge: it stays as set after the router or app stops.
+            match ep.set_scalar(clamped / 100.0) {
+                Ok(()) => {
+                    self.device_win_vol
+                        .insert(device_id.to_string(), normalize_zero_f32(clamped));
+                }
+                Err(err) => self.logger.warn(&format!(
+                    "Failed setting Windows volume of {device_id}: {err:#}"
+                )),
+            }
+            return;
+        }
         if let Some(dev) = self.config.devices.iter_mut().find(|d| d.id == device_id) {
             dev.volume_pct = clamped;
             self.mark_config_dirty();
@@ -1989,7 +2106,7 @@ impl ServiceRuntime {
             testing_ids.insert(out.device_id.clone());
         }
 
-        let (devices, streaming, included) = compute_device_views_and_counters(
+        let (mut devices, streaming, included) = compute_device_views_and_counters(
             self.phase,
             &self.config.devices,
             &active_map,
@@ -1999,6 +2116,11 @@ impl ServiceRuntime {
             &testing_ids,
             self.now_ms(),
         );
+        for view in &mut devices {
+            if let Some(pct) = self.device_win_vol.get(&view.id) {
+                view.volume_pct = *pct;
+            }
+        }
 
         let metronome = snap
             .as_ref()

@@ -322,7 +322,12 @@ pub fn run() {
                 opts,
                 Box::new(move |state: &RouterState| {
                     let _ = app_handle.emit("router-state", state);
-                    tray_for_cb.update(state);
+                    // Tray setters run on the main thread and wait for it. Post the update
+                    // instead of waiting: the main thread may itself be waiting for the
+                    // router (Quit and app exit call `shutdown`), which would deadlock.
+                    let tray = Arc::clone(&tray_for_cb);
+                    let state = state.clone();
+                    let _ = app_handle.run_on_main_thread(move || tray.update(&state));
                 }),
             )
             .map_err(|e| format!("Failed to start Audio Router: {e:#}"));

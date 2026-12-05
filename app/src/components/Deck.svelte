@@ -1,11 +1,8 @@
 <script lang="ts">
-  import {
-    EXTERNAL_URLS,
-    clamp,
-    createThrottledSender,
-  } from '../lib/format';
+  import { EXTERNAL_URLS } from '../lib/format';
   import type { CableStatus, DeviceView, MasterView, Phase } from '../lib/types';
   import SpeakerIcon from './SpeakerIcon.svelte';
+  import VolumeControl from './VolumeControl.svelte';
 
   interface Props {
     phase: Phase;
@@ -33,23 +30,6 @@
     onOpenUrl,
   }: Props = $props();
 
-  let draggingMaster = $state(false);
-  let localMasterPct = $state(0);
-
-  const masterSender = createThrottledSender<number>((val) => {
-    onMasterVolume(val);
-  }, 50);
-
-  $effect(() => {
-    if (!draggingMaster) {
-      localMasterPct = Math.round(master.volumePct);
-    }
-  });
-
-  $effect(() => {
-    return () => masterSender.cancel();
-  });
-
   const isTransitioning = $derived(phase === 'starting' || phase === 'stopping');
   const isPressed = $derived(phase === 'on' || phase === 'starting');
   const listenDisabled = $derived(isTransitioning || cable === 'missing');
@@ -70,20 +50,6 @@
         return 'OFF';
     }
   });
-
-  function handleMasterInput(e: Event) {
-    const val = clamp(Number((e.currentTarget as HTMLInputElement).value), 0, 100);
-    draggingMaster = true;
-    localMasterPct = val;
-    masterSender.push(val);
-  }
-
-  function handleMasterCommit(e: Event) {
-    const val = clamp(Number((e.currentTarget as HTMLInputElement).value), 0, 100);
-    localMasterPct = val;
-    masterSender.flush(val);
-    draggingMaster = false;
-  }
 </script>
 
 <section class="deck" aria-label="Listen Together control deck">
@@ -138,9 +104,6 @@
     <div class="master-head">
       <label class="silk" for="master-volume-slider">MASTER</label>
       <div class="master-right">
-        <span class="master-val">
-          {master.available ? `${localMasterPct}%` : '—'}
-        </span>
         <button
           type="button"
           class="mute-btn"
@@ -155,16 +118,12 @@
       </div>
     </div>
 
-    <input
-      id="master-volume-slider"
-      type="range"
-      min="0"
-      max="100"
-      step="1"
-      value={localMasterPct}
+    <VolumeControl
+      sliderId="master-volume-slider"
+      value={master.volumePct}
+      name="Master"
       disabled={!master.available}
-      oninput={handleMasterInput}
-      onchange={handleMasterCommit}
+      onChange={onMasterVolume}
     />
 
     <div class="master-note">
@@ -318,14 +277,6 @@
     display: flex;
     align-items: center;
     gap: 8px;
-  }
-
-  .master-val {
-    font-size: 15px;
-    font-weight: 600;
-    color: var(--ink);
-    min-width: 40px;
-    text-align: right;
   }
 
   .mute-btn {
