@@ -7,25 +7,29 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use ar_engine::com;
-use ar_engine::devices::{Dir, Role, default_device_id, find_device, list_devices};
+use ar_engine::devices::{
+    DevState, Dir, Role, default_device_id, find_device, list_devices, list_present_devices,
+    wait_for_state,
+};
 use ar_engine::engine::drift::DriftConfig;
 use ar_engine::engine::{
     Engine, EngineConfig, EngineSnapshot, MAX_OUTPUTS, OutputId, OutputSpec, OutputState,
     SourceConfig, TestToneTarget,
 };
-use ar_engine::policy::set_default_endpoint;
+use ar_engine::policy::{set_default_endpoint, set_endpoint_visibility};
 use ar_engine::tone::{ToneKind, play_on_device};
 use ar_engine::volume::EndpointVolume;
 
 use crate::config::{
-    DefaultsBackup, RouterConfig, SavedDevice, backup_path, load_backup, load_config,
-    quarantine_corrupt_backup, remove_backup, save_backup_atomic, save_config,
+    CableVolumeHint, DefaultsBackup, RouterConfig, SavedDevice, backup_path, load_backup,
+    load_config, quarantine_corrupt_backup, remove_backup, save_backup_atomic, save_config,
 };
 use crate::logger::RouterLogger;
 use crate::logic::{
     ActiveDeviceMeta, ActiveEngineOutput, AntiFightDecision, AntiFightTracker, CommsMicDecision,
     DesiredOutput, ReconcileAction, ReconcileInput, RetryState, backoff_ms, build_backup_entries,
-    compute_device_views_and_counters, decide_comms_mic, derive_device_kind, is_cable_render_device,
+    compute_device_views_and_counters, decide_comms_mic, derive_device_kind,
+    is_cable_capture_device, is_cable_render_device,
     pick_default_on_cable_action_target, reconcile, select_restore_target,
 };
 use crate::types::{
@@ -43,6 +47,8 @@ const TELEMETRY_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// How often battery levels are re-read (Windows itself updates them rarely).
 const BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long to wait for re-enabled VB-CABLE endpoints to become active.
+const CABLE_ENABLE_TIMEOUT: Duration = Duration::from_secs(3);
 const SOURCE_RESET_RUNNING_MS: u64 = 10_000;
 const TEST_TONE_DURATION: Duration = Duration::from_secs(2);
 const TEST_TONE_LEVEL_DB: f32 = -24.0;
@@ -59,6 +65,8 @@ const MSG_DEFAULT_ON_CABLE: &str =
 const MSG_ANTI_FIGHT: &str =
     "Windows keeps changing the default output. Audio Router stopped switching it back.";
 const MSG_METRONOME_OFF: &str = "Turn Listen Together on first.";
+const MSG_CABLE_DISABLED: &str =
+    "VB-CABLE was turned off in Windows Sound settings, so Listen Together stopped.";
 
 pub type OnChangeCallback = Box<dyn Fn(&RouterState) + Send + Sync>;
 
@@ -74,6 +82,7 @@ pub enum ServiceCmd {
     SetMasterVolume(f32),
     SetMasterMuted(bool),
     SetGuardCommsMic(bool),
+    SetHideCableWhenOff(bool),
     TestDevice(String, mpsc::SyncSender<anyhow::Result<()>>),
     SetMetronome(bool, mpsc::SyncSender<anyhow::Result<()>>),
     DismissNotice(u64),
@@ -98,6 +107,13 @@ struct ActiveRenderInfo {
     kind: DeviceKind,
     sample_rate: Option<u32>,
     is_cable: bool,
+}
+
+/// A VB-CABLE endpoint (render or capture) that is active or disabled.
+struct CableEndpoint {
+    id: String,
+    name: String,
+    state: DevState,
 }
 
 struct StandaloneTestHandle {
@@ -129,7 +145,12 @@ struct ServiceRuntime {
     cable_render_name: Option<String>,
     cable_capture_id: Option<String>,
     cable_capture_name: Option<String>,
+    /// `Ready` when CABLE Input and CABLE Output exist, even if disabled while off.
     cable_status: CableStatus,
+    /// CABLE Input and CABLE Output are both enabled (usable by the engine).
+    cable_active: bool,
+    /// Every VB-CABLE endpoint (CABLE Input, CABLE In 16ch, CABLE Output) and its state.
+    cable_endpoints: Vec<CableEndpoint>,
 
     master_ep: Option<(String, EndpointVolume)>,
     master_view: MasterView,
@@ -198,6 +219,7 @@ pub fn spawn_service(
         available: Vec::new(),
         notices: Vec::new(),
         guard_comms_mic: true,
+        hide_cable_when_off: true,
     };
     let shared_state = Arc::new(Mutex::new(initial_placeholder));
     let shared_clone = Arc::clone(&shared_state);
@@ -341,6 +363,7 @@ impl ServiceRuntime {
             available: Vec::new(),
             notices: Vec::new(),
             guard_comms_mic: true,
+            hide_cable_when_off: true,
         };
 
         let mut rt = Self {
@@ -361,6 +384,8 @@ impl ServiceRuntime {
             cable_capture_id: None,
             cable_capture_name: None,
             cable_status: CableStatus::Missing,
+            cable_active: false,
+            cable_endpoints: Vec::new(),
             master_ep: None,
             master_view: placeholder.master.clone(),
             device_eps: HashMap::new(),
@@ -407,6 +432,10 @@ impl ServiceRuntime {
 
         if rt.opts.manage_default_device {
             rt.recover_from_crash_if_needed();
+        }
+        // The router always starts off: hide VB-CABLE now if the user wants it hidden.
+        if rt.config.hide_cable_when_off {
+            rt.hide_cable_endpoints();
         }
         rt.sync_default_on_cable_notice();
 
@@ -600,6 +629,29 @@ impl ServiceRuntime {
                         .info(&format!("Communications microphone guard set to {on}"));
                 }
             }
+            ServiceCmd::SetHideCableWhenOff(on) => {
+                if self.config.hide_cable_when_off != on {
+                    self.config.hide_cable_when_off = on;
+                    self.mark_config_dirty();
+                    self.logger
+                        .info(&format!("Hide VB-CABLE while off set to {on}"));
+                }
+                if on {
+                    if self.phase == Phase::Off {
+                        self.hide_cable_endpoints();
+                        self.sync_default_on_cable_notice();
+                    }
+                } else if let Err(err) = self.show_cable_endpoints(true) {
+                    self.logger
+                        .warn(&format!("Failed to turn VB-CABLE back on: {err:#}"));
+                    self.push_notice(
+                        NoticeKind::Error,
+                        format!("Could not turn VB-CABLE back on: {err:#}"),
+                        None,
+                        None,
+                    );
+                }
+            }
             ServiceCmd::TestDevice(device_id, reply) => {
                 let res = self.test_device(&device_id);
                 let _ = reply.send(res);
@@ -635,7 +687,9 @@ impl ServiceRuntime {
                 self.poll_master_volume();
                 self.poll_device_volumes();
                 if self.phase == Phase::On {
-                    self.tick_on_phase();
+                    if !self.stop_if_cable_disabled() {
+                        self.tick_on_phase();
+                    }
                 } else if self.phase == Phase::Off {
                     self.sync_default_on_cable_notice();
                 }
@@ -750,7 +804,8 @@ impl ServiceRuntime {
     }
 
     fn refresh_devices(&mut self) {
-        let render_devs = match list_devices(Dir::Render, false) {
+        // Active and disabled endpoints: VB-CABLE stays "present" while it is hidden.
+        let render_present = match list_present_devices(Dir::Render) {
             Ok(list) => list,
             Err(err) => {
                 self.logger
@@ -758,7 +813,7 @@ impl ServiceRuntime {
                 return;
             }
         };
-        let capture_devs = match list_devices(Dir::Capture, false) {
+        let capture_present = match list_present_devices(Dir::Capture) {
             Ok(list) => list,
             Err(err) => {
                 self.logger
@@ -767,37 +822,29 @@ impl ServiceRuntime {
             }
         };
 
-        let render_candidates: Vec<(String, String)> = render_devs
+        let render_candidates: Vec<(String, String)> = render_present
             .iter()
             .map(|d| (d.id.clone(), d.name.clone()))
             .collect();
-        let capture_candidates: Vec<(String, String)> = capture_devs
+        let capture_candidates: Vec<(String, String)> = capture_present
             .iter()
             .map(|d| (d.id.clone(), d.name.clone()))
             .collect();
 
         let cable_render = ar_engine::devices::select(&self.opts.cable_render_query, &render_candidates)
             .ok()
-            .map(|idx| {
-                (
-                    render_devs[idx].id.clone(),
-                    render_devs[idx].name.clone(),
-                )
-            });
+            .map(|idx| &render_present[idx]);
         let cable_capture =
             ar_engine::devices::select(&self.opts.cable_capture_query, &capture_candidates)
                 .ok()
-                .map(|idx| {
-                    (
-                        capture_devs[idx].id.clone(),
-                        capture_devs[idx].name.clone(),
-                    )
-                });
+                .map(|idx| &capture_present[idx]);
 
-        self.cable_render_id = cable_render.as_ref().map(|(id, _)| id.clone());
-        self.cable_render_name = cable_render.as_ref().map(|(_, name)| name.clone());
-        self.cable_capture_id = cable_capture.as_ref().map(|(id, _)| id.clone());
-        self.cable_capture_name = cable_capture.as_ref().map(|(_, name)| name.clone());
+        self.cable_render_id = cable_render.map(|d| d.id.clone());
+        self.cable_render_name = cable_render.map(|d| d.name.clone());
+        self.cable_capture_id = cable_capture.map(|d| d.id.clone());
+        self.cable_capture_name = cable_capture.map(|d| d.name.clone());
+        self.cable_active = cable_render.is_some_and(|d| d.state == DevState::Active)
+            && cable_capture.is_some_and(|d| d.state == DevState::Active);
 
         self.cable_status =
             if self.cable_render_id.is_some() && self.cable_capture_id.is_some() {
@@ -805,6 +852,38 @@ impl ServiceRuntime {
             } else {
                 CableStatus::Missing
             };
+
+        let mut cable_endpoints = Vec::new();
+        for d in &render_present {
+            if is_cable_render_device(
+                &d.id,
+                &d.name,
+                self.cable_render_id.as_deref(),
+                self.cable_render_name.as_deref(),
+                self.cable_capture_name.as_deref(),
+            ) {
+                cable_endpoints.push(CableEndpoint {
+                    id: d.id.clone(),
+                    name: d.name.clone(),
+                    state: d.state,
+                });
+            }
+        }
+        for d in &capture_present {
+            if is_cable_capture_device(&d.id, &d.name, self.cable_capture_id.as_deref()) {
+                cable_endpoints.push(CableEndpoint {
+                    id: d.id.clone(),
+                    name: d.name.clone(),
+                    state: d.state,
+                });
+            }
+        }
+        self.cable_endpoints = cable_endpoints;
+
+        let render_devs: Vec<_> = render_present
+            .into_iter()
+            .filter(|d| d.state == DevState::Active)
+            .collect();
 
         if self.cable_status == CableStatus::Ready {
             self.notices
@@ -855,8 +934,14 @@ impl ServiceRuntime {
             self.mark_config_dirty();
         }
 
-        // Refresh EndpointVolume handle for CABLE Input if missing or ID changed.
-        match &self.cable_render_id {
+        // Refresh EndpointVolume handle for CABLE Input if missing or ID changed
+        // (none while CABLE Input is disabled: its volume cannot be read then).
+        let cable_render_live = self.cable_render_id.clone().filter(|cid| {
+            self.cable_endpoints
+                .iter()
+                .any(|e| e.id == *cid && e.state == DevState::Active)
+        });
+        match &cable_render_live {
             Some(cid) => {
                 let need_rebind = self
                     .master_ep
@@ -1025,10 +1110,15 @@ impl ServiceRuntime {
         }
 
         let Some((cid, ep)) = &self.master_ep else {
-            self.master_view = MasterView {
+            // CABLE Input hidden while off: show the volume it had before (read-only).
+            let hint = self.config.cable_volume_hint.unwrap_or(CableVolumeHint {
                 volume_pct: 0.0,
-                db: None,
                 muted: false,
+            });
+            self.master_view = MasterView {
+                volume_pct: hint.volume_pct,
+                db: None,
+                muted: hint.muted,
                 available: false,
             };
             return;
@@ -1137,8 +1227,11 @@ impl ServiceRuntime {
             .clone()
             .context("CABLE capture device missing")?;
 
-        self.notices
-            .retain(|n| n.kind != NoticeKind::CableMissing && n.kind != NoticeKind::DefaultOnCable);
+        self.notices.retain(|n| {
+            n.kind != NoticeKind::CableMissing
+                && n.kind != NoticeKind::DefaultOnCable
+                && n.message != MSG_CABLE_DISABLED
+        });
 
         self.phase = Phase::Starting;
         self.anti_fight.reset();
@@ -1179,6 +1272,21 @@ impl ServiceRuntime {
             }
         }
 
+        // (b2) Turn CABLE Input and CABLE Output back on if they were hidden while off.
+        if let Err(err) = self.show_cable_endpoints(false) {
+            self.logger
+                .error(&format!("Failed to turn VB-CABLE on: {err:#}"));
+            if created_backup {
+                let _ = remove_backup(&self.opts.config_dir);
+            }
+            if self.config.hide_cable_when_off {
+                self.hide_cable_endpoints();
+            }
+            self.phase = Phase::Off;
+            self.publish_if_changed();
+            return Err(err).context("failed to turn VB-CABLE on");
+        }
+
         // (c) Start Engine with zero outputs, then reconcile desired outputs.
         let (init_gain, init_db) = self.current_master_gain_pair();
         let eng = match Engine::start(EngineConfig {
@@ -1200,6 +1308,9 @@ impl ServiceRuntime {
                     .error(&format!("Engine failed to start: {err:#}"));
                 if created_backup {
                     let _ = remove_backup(&self.opts.config_dir);
+                }
+                if self.config.hide_cable_when_off {
+                    self.hide_cable_endpoints();
                 }
                 self.phase = Phase::Off;
                 self.publish_if_changed();
@@ -1223,6 +1334,9 @@ impl ServiceRuntime {
                 let _ = self.restore_from_backup(false);
                 if created_backup {
                     let _ = remove_backup(&self.opts.config_dir);
+                }
+                if self.config.hide_cable_when_off {
+                    self.hide_cable_endpoints();
                 }
                 self.retry_states.clear();
                 self.phase = Phase::Off;
@@ -1280,10 +1394,129 @@ impl ServiceRuntime {
             }
         }
 
+        // Hide VB-CABLE after the previous output is back (Windows would pick a fallback
+        // default by itself if CABLE Input were still the default).
+        if self.config.hide_cable_when_off {
+            self.hide_cable_endpoints();
+        }
+
         self.sync_default_on_cable_notice();
         self.phase = Phase::Off;
         self.logger.info("Listen Together disabled (Phase::Off)");
         self.publish_if_changed();
+        Ok(())
+    }
+
+    /// While on, turns Listen Together off if CABLE Input or CABLE Output was disabled outside
+    /// the app (Sound settings). Returns `true` if it did.
+    fn stop_if_cable_disabled(&mut self) -> bool {
+        if self.cable_status != CableStatus::Ready || self.cable_active {
+            return false;
+        }
+        self.logger.warn(
+            "VB-CABLE was disabled outside Audio Router while on; turning Listen Together off",
+        );
+        self.notices.retain(|n| n.message != MSG_CABLE_DISABLED);
+        self.push_notice(NoticeKind::Error, MSG_CABLE_DISABLED.to_string(), None, None);
+        let _ = self.disable_router();
+        true
+    }
+
+    /// Disables every enabled VB-CABLE endpoint (used while Listen Together is off), after
+    /// remembering the CABLE Input volume so the Master control can still show it.
+    fn hide_cable_endpoints(&mut self) {
+        self.refresh_devices();
+        self.poll_master_volume();
+        if self.master_view.available {
+            let hint = CableVolumeHint {
+                volume_pct: self.master_view.volume_pct,
+                muted: self.master_view.muted,
+            };
+            if self.config.cable_volume_hint != Some(hint) {
+                self.config.cable_volume_hint = Some(hint);
+                self.mark_config_dirty();
+            }
+        }
+
+        let targets: Vec<(String, String)> = self
+            .cable_endpoints
+            .iter()
+            .filter(|e| e.state == DevState::Active)
+            .map(|e| (e.id.clone(), e.name.clone()))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+
+        // The volume handle stops working once CABLE Input is disabled.
+        self.master_ep = None;
+        let mut failed = Vec::new();
+        for (id, name) in &targets {
+            if let Err(err) = set_endpoint_visibility(id, false) {
+                self.logger
+                    .warn(&format!("Failed to disable {name} ({id}): {err:#}"));
+                failed.push(name.clone());
+            }
+        }
+        let hidden = targets.len() - failed.len();
+        if hidden > 0 {
+            self.logger.info(&format!(
+                "Disabled {hidden} VB-CABLE endpoint(s) while Listen Together is off"
+            ));
+        }
+        if !failed.is_empty() {
+            self.push_notice(
+                NoticeKind::Error,
+                format!(
+                    "Could not hide {} while Listen Together is off.",
+                    failed.join(", ")
+                ),
+                None,
+                None,
+            );
+        }
+        self.refresh_devices();
+        self.poll_master_volume();
+    }
+
+    /// Enables disabled VB-CABLE endpoints and waits until they are active. With `all` it
+    /// also enables the ones the router never uses (CABLE In 16ch); otherwise only
+    /// CABLE Input and CABLE Output.
+    fn show_cable_endpoints(&mut self, all: bool) -> anyhow::Result<()> {
+        self.refresh_devices();
+        let targets: Vec<(String, String)> = self
+            .cable_endpoints
+            .iter()
+            .filter(|e| e.state == DevState::Disabled)
+            .filter(|e| {
+                all || self.cable_render_id.as_deref() == Some(e.id.as_str())
+                    || self.cable_capture_id.as_deref() == Some(e.id.as_str())
+            })
+            .map(|e| (e.id.clone(), e.name.clone()))
+            .collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+
+        let started = Instant::now();
+        for (id, name) in &targets {
+            set_endpoint_visibility(id, true).with_context(|| format!("could not turn on {name}"))?;
+        }
+        for (id, name) in &targets {
+            if wait_for_state(id, DevState::Active, CABLE_ENABLE_TIMEOUT)?.is_none() {
+                anyhow::bail!(
+                    "{name} did not turn on within {} s",
+                    CABLE_ENABLE_TIMEOUT.as_secs()
+                );
+            }
+        }
+        self.logger.info(&format!(
+            "Enabled {} VB-CABLE endpoint(s) in {:.0} ms",
+            targets.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        ));
+        self.refresh_devices();
+        self.poll_master_volume();
         Ok(())
     }
 
@@ -1313,6 +1546,9 @@ impl ServiceRuntime {
         if self.opts.manage_default_device {
             self.refresh_devices();
             let _ = self.restore_from_backup(false);
+        }
+        if self.config.hide_cable_when_off {
+            self.hide_cable_endpoints();
         }
         if self.config_dirty_at.is_some() {
             self.flush_config();
@@ -1649,6 +1885,9 @@ impl ServiceRuntime {
         }
 
         self.refresh_devices();
+        if self.stop_if_cable_disabled() {
+            return;
+        }
         if self.cable_status == CableStatus::Missing {
             self.logger
                 .warn("VB-CABLE disappeared while running; turning Listen Together off");
@@ -1676,6 +1915,9 @@ impl ServiceRuntime {
     fn try_restart_engine(&mut self) {
         self.source_retry_at = None;
         self.refresh_devices();
+        if self.stop_if_cable_disabled() {
+            return;
+        }
         if self.cable_status == CableStatus::Missing {
             self.notices
                 .retain(|n| n.kind != NoticeKind::CableMissing);
@@ -2312,6 +2554,7 @@ impl ServiceRuntime {
             available: self.build_available_list(),
             notices: self.notices.clone(),
             guard_comms_mic: self.config.guard_comms_mic,
+            hide_cable_when_off: self.config.hide_cable_when_off,
         }
     }
 

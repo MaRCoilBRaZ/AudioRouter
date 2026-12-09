@@ -101,8 +101,18 @@ pub struct DeviceInfo {
 /// Lists audio endpoints for the given direction.
 pub fn list_devices(dir: Dir, include_inactive: bool) -> anyhow::Result<Vec<DeviceInfo>> {
     com::init_mta()?;
+    to_infos(dir, enumerate_wasapi_devices(dir, include_inactive)?)
+}
 
-    let raw_devices = enumerate_wasapi_devices(dir, include_inactive)?;
+/// Lists active and disabled endpoints for the given direction (skips unplugged and
+/// not-present ones, such as Bluetooth devices that were removed long ago).
+pub fn list_present_devices(dir: Dir) -> anyhow::Result<Vec<DeviceInfo>> {
+    com::init_mta()?;
+    let mask = DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0);
+    to_infos(dir, enumerate_with_mask(dir, mask)?)
+}
+
+fn to_infos(dir: Dir, raw_devices: Vec<Device>) -> anyhow::Result<Vec<DeviceInfo>> {
     let mut infos = Vec::with_capacity(raw_devices.len());
 
     for dev in raw_devices {
@@ -170,7 +180,10 @@ fn enumerate_wasapi_devices(dir: Dir, include_inactive: bool) -> anyhow::Result<
             | DEVICE_STATE_NOTPRESENT.0
             | DEVICE_STATE_UNPLUGGED.0,
     );
+    enumerate_with_mask(dir, state_mask)
+}
 
+fn enumerate_with_mask(dir: Dir, state_mask: DEVICE_STATE) -> anyhow::Result<Vec<Device>> {
     // SAFETY: COM is initialized as MTA via `com::init_mta()`, and all COM interfaces are used on this apartment.
     unsafe {
         let enumerator: IMMDeviceEnumerator =
@@ -283,6 +296,33 @@ pub fn find_device(dir: Dir, query: &str) -> anyhow::Result<Device> {
 
     let idx = select(query, &candidates).map_err(|msg| anyhow::anyhow!("{msg}"))?;
     Ok(devices.swap_remove(idx))
+}
+
+/// Returns the current state of the endpoint with `device_id` (works for disabled endpoints too).
+pub fn device_state(device_id: &str) -> anyhow::Result<DevState> {
+    com::init_mta()?;
+    let enumerator = DeviceEnumerator::new()?;
+    let dev = enumerator.get_device(device_id)?;
+    Ok(DevState::from(dev.get_state()?))
+}
+
+/// Polls [`device_state`] every 10 ms until it equals `want` or `timeout` passes.
+/// Returns the elapsed time on success, `None` on timeout.
+pub fn wait_for_state(
+    device_id: &str,
+    want: DevState,
+    timeout: std::time::Duration,
+) -> anyhow::Result<Option<std::time::Duration>> {
+    let start = std::time::Instant::now();
+    loop {
+        if device_state(device_id)? == want {
+            return Ok(Some(start.elapsed()));
+        }
+        if start.elapsed() >= timeout {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// Returns the device ID of the default endpoint for `(dir, role)`, or `None` if no default exists.

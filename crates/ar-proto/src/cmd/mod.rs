@@ -4,6 +4,7 @@ pub mod devices;
 pub mod multi;
 pub mod router;
 pub mod tone;
+pub mod visibility;
 pub mod volume;
 
 use ar_engine::devices::MixFormat;

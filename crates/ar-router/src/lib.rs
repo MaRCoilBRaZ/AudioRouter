@@ -196,6 +196,15 @@ impl Router {
             .send(ServiceEvent::Cmd(ServiceCmd::SetGuardCommsMic(on)));
     }
 
+    /// Queues the "hide VB-CABLE while off" setting and returns immediately. Turning it on while
+    /// off disables the VB-CABLE endpoints at once; turning it off enables them again.
+    pub fn set_hide_cable_when_off(&self, on: bool) {
+        let _ = self
+            .inner
+            .tx
+            .send(ServiceEvent::Cmd(ServiceCmd::SetHideCableWhenOff(on)));
+    }
+
     /// Plays a 2-second `-24 dBFS` beep on `device_id` (via engine when Playing, else standalone).
     pub fn test_device(&self, device_id: &str) -> anyhow::Result<()> {
         let id = device_id.to_string();
@@ -290,6 +299,7 @@ mod tests {
                 }),
             }],
             guard_comms_mic: true,
+            hide_cable_when_off: true,
         };
 
         let json = serde_json::to_string(&sample).unwrap();

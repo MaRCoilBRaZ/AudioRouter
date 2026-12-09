@@ -80,6 +80,7 @@ export interface RouterState {
   available: AvailableDevice[];
   notices: Notice[];
   guardCommsMic: boolean;
+  hideCableWhenOff: boolean;
 }
 
 export interface AppInfo {

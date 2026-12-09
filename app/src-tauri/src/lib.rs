@@ -205,6 +205,13 @@ async fn set_guard_comms_mic(on: bool, state: State<'_, AppState>) -> Result<(),
 }
 
 #[tauri::command]
+async fn set_hide_cable_when_off(on: bool, state: State<'_, AppState>) -> Result<(), String> {
+    let router = router_handle(&state)?;
+    router.set_hide_cable_when_off(on);
+    Ok(())
+}
+
+#[tauri::command]
 async fn test_device(device_id: String, state: State<'_, AppState>) -> Result<(), String> {
     let router = router_handle(&state)?;
     run_blocking_router(router, move |r| r.test_device(&device_id)).await
@@ -365,6 +372,7 @@ pub fn run() {
             set_master_volume,
             set_master_muted,
             set_guard_comms_mic,
+            set_hide_cable_when_off,
             test_device,
             set_metronome,
             dismiss_notice,
@@ -406,6 +414,7 @@ mod tests {
             available: vec![],
             notices: vec![],
             guard_comms_mic: true,
+            hide_cable_when_off: true,
         }
     }
 

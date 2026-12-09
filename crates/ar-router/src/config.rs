@@ -23,6 +23,21 @@ pub struct RouterConfig {
     /// Switch the communications microphone back when a Bluetooth device takes it on connect.
     #[serde(default = "default_true")]
     pub guard_comms_mic: bool,
+    /// Disable the VB-CABLE endpoints while Listen Together is off, so Windows and apps
+    /// do not list them and Windows cannot pick them as the default output.
+    #[serde(default = "default_true")]
+    pub hide_cable_when_off: bool,
+    /// Last CABLE Input volume read before the endpoints were hidden (shown while hidden).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cable_volume_hint: Option<CableVolumeHint>,
+}
+
+/// CABLE Input volume remembered while the endpoint is disabled and cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CableVolumeHint {
+    pub volume_pct: f32,
+    pub muted: bool,
 }
 
 fn default_true() -> bool {
@@ -35,6 +50,8 @@ impl Default for RouterConfig {
             version: CONFIG_VERSION,
             devices: Vec::new(),
             guard_comms_mic: true,
+            hide_cable_when_off: true,
+            cable_volume_hint: None,
         }
     }
 }
@@ -199,6 +216,14 @@ fn parse_and_sanitize_config(raw: &str) -> anyhow::Result<RouterConfig> {
         version: CONFIG_VERSION,
         devices,
         guard_comms_mic: parsed.guard_comms_mic,
+        hide_cable_when_off: parsed.hide_cable_when_off,
+        cable_volume_hint: parsed
+            .cable_volume_hint
+            .filter(|h| h.volume_pct.is_finite())
+            .map(|h| CableVolumeHint {
+                volume_pct: h.volume_pct.clamp(0.0, 100.0),
+                muted: h.muted,
+            }),
     })
 }
 
@@ -353,6 +378,11 @@ mod tests {
                 },
             ],
             guard_comms_mic: false,
+            hide_cable_when_off: false,
+            cable_volume_hint: Some(CableVolumeHint {
+                volume_pct: 64.0,
+                muted: true,
+            }),
         };
 
         save_config(&dir, &cfg).unwrap();
@@ -360,6 +390,8 @@ mod tests {
         assert!(raw.contains("\"volumePct\""));
         assert!(raw.contains("\"offsetMs\""));
         assert!(raw.contains("\"guardCommsMic\": false"));
+        assert!(raw.contains("\"hideCableWhenOff\": false"));
+        assert!(raw.contains("\"cableVolumeHint\""));
 
         let loaded = load_config(&dir, 1_700_000_789).unwrap();
         assert_eq!(loaded.damaged_backup_name, None);
@@ -374,6 +406,27 @@ mod tests {
         let res = load_config(&dir, 1_700_000_999).unwrap();
         assert_eq!(res.damaged_backup_name, None);
         assert!(res.config.guard_comms_mic);
+        assert!(res.config.hide_cable_when_off);
+        assert_eq!(res.config.cable_volume_hint, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cable_volume_hint_is_clamped_and_bad_values_dropped() {
+        let dir = temp_dir("hint-clamp");
+        fs::write(
+            config_path(&dir),
+            br#"{"version":1,"devices":[],"cableVolumeHint":{"volumePct":180,"muted":false}}"#,
+        )
+        .unwrap();
+        let res = load_config(&dir, 1_700_001_111).unwrap();
+        assert_eq!(
+            res.config.cable_volume_hint,
+            Some(CableVolumeHint {
+                volume_pct: 100.0,
+                muted: false
+            })
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -28,6 +28,8 @@ enum Commands {
     Multi(cmd::multi::MultiArgs),
     /// Run the high-level Audio Router service with hotplug, default switching, and volume follow
     Router(cmd::router::RouterArgs),
+    /// Enable, disable, or test-toggle an audio endpoint (Sound control panel Enable/Disable)
+    Visibility(cmd::visibility::VisibilityArgs),
 }
 
 fn main() {
@@ -40,6 +42,7 @@ fn main() {
         Commands::Volume(args) => cmd::volume::run(args),
         Commands::Multi(args) => cmd::multi::run(args),
         Commands::Router(args) => cmd::router::run(args),
+        Commands::Visibility(args) => cmd::visibility::run(args),
     };
 
     if let Err(err) = res {

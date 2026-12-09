@@ -66,11 +66,29 @@ mod raw_policy {
             pv: *mut PROPVARIANT,
         ) -> HRESULT;
         pub(super) fn SetDefaultEndpoint(&self, device_id: PCWSTR, role: ERole) -> HRESULT;
-        fn SetEndpointVisibility(&self, device_id: PCWSTR, visible: i32) -> HRESULT;
+        pub(super) fn SetEndpointVisibility(&self, device_id: PCWSTR, visible: i32) -> HRESULT;
     }
 }
 
 use raw_policy::IPolicyConfig;
+
+/// Enables (`visible = true`) or disables an audio endpoint, like "Enable"/"Disable" in the
+/// Windows Sound control panel. The endpoint keeps its ID; a disabled endpoint is hidden from
+/// apps and cannot be picked as a Windows default.
+pub fn set_endpoint_visibility(device_id: &str, visible: bool) -> anyhow::Result<()> {
+    com::init_mta()?;
+    let w_id = HSTRING::from(device_id);
+    // SAFETY: COM is initialized; `CLSID_POLICY_CONFIG_CLIENT` implements `IPolicyConfig`
+    // and `w_id` stays alive for the duration of `SetEndpointVisibility`.
+    let hr = unsafe {
+        let policy: IPolicyConfig = CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
+            .context("failed to instantiate CPolicyConfigClient")?;
+        policy.SetEndpointVisibility(PCWSTR(w_id.as_ptr()), i32::from(visible))
+    };
+    hr.ok()
+        .with_context(|| format!("SetEndpointVisibility({visible}) failed for {device_id}"))?;
+    Ok(())
+}
 
 /// Sets the Windows default audio endpoint for `role` to `device_id`.
 pub fn set_default_endpoint(device_id: &str, role: Role) -> anyhow::Result<()> {

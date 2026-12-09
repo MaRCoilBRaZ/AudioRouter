@@ -23,6 +23,7 @@
     available: [],
     notices: [],
     guardCommsMic: true,
+    hideCableWhenOff: true,
   };
 
   const mockUi = api.isMock
@@ -277,6 +278,8 @@
           <SettingsView
             cable={routerState.cable}
             guardCommsMic={routerState.guardCommsMic}
+            hideCableWhenOff={routerState.hideCableWhenOff}
+            onHideCableWhenOff={(on) => runAction(() => api.setHideCableWhenOff(on))}
             onGuardCommsMic={(on) => runAction(() => api.setGuardCommsMic(on))}
             {info}
             onOpenConfigDir={() => runAction(() => api.openConfigDir())}

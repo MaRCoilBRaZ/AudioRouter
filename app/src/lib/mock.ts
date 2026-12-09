@@ -216,10 +216,12 @@ function manyDevices(): DeviceView[] {
 }
 
 function buildScenario(name: ScenarioName): RouterState {
-  return { ...buildScenarioBase(name), guardCommsMic: true };
+  return { ...buildScenarioBase(name), guardCommsMic: true, hideCableWhenOff: true };
 }
 
-function buildScenarioBase(name: ScenarioName): Omit<RouterState, 'guardCommsMic'> {
+function buildScenarioBase(
+  name: ScenarioName,
+): Omit<RouterState, 'guardCommsMic' | 'hideCableWhenOff'> {
   const now = Date.now();
   switch (name) {
     case 'off':
@@ -551,6 +553,11 @@ export function createMockApi() {
 
     async setGuardCommsMic(on: boolean): Promise<void> {
       state.guardCommsMic = on;
+      emit();
+    },
+
+    async setHideCableWhenOff(on: boolean): Promise<void> {
+      state.hideCableWhenOff = on;
       emit();
     },
 

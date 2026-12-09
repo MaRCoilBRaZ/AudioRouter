@@ -129,7 +129,9 @@
     <div class="master-note">
       {master.available
         ? 'Follows Windows volume keys'
-        : 'Unavailable — VB-CABLE missing'}
+        : cable === 'missing'
+          ? 'Unavailable — VB-CABLE missing'
+          : 'Works while Listen Together is on'}
     </div>
   </div>
 </section>

@@ -6,13 +6,23 @@
     cable: CableStatus;
     guardCommsMic: boolean;
     onGuardCommsMic: (on: boolean) => void;
+    hideCableWhenOff: boolean;
+    onHideCableWhenOff: (on: boolean) => void;
     info: AppInfo | null;
     onOpenConfigDir: () => void;
     onOpenUrl: (url: string) => void;
   }
 
-  let { cable, guardCommsMic, onGuardCommsMic, info, onOpenConfigDir, onOpenUrl }: Props =
-    $props();
+  let {
+    cable,
+    guardCommsMic,
+    onGuardCommsMic,
+    hideCableWhenOff,
+    onHideCableWhenOff,
+    info,
+    onOpenConfigDir,
+    onOpenUrl,
+  }: Props = $props();
 </script>
 
 <section class="page" aria-labelledby="settings-title">
@@ -38,6 +48,26 @@
         >
           Get VB-CABLE
         </button>
+      </div>
+      <div class="row-between">
+        <p class="body-copy setting-copy" id="cable-hide-desc">
+          Turn off CABLE Input and CABLE Output while Listen Together is off, so
+          Windows and your apps don't list them and Windows can't pick them as
+          the default output. They come back when you turn Listen Together on.
+          Turn this off if you use VB-CABLE with other apps.
+        </p>
+        <label class="sw-label">
+          <input
+            type="checkbox"
+            {...({ switch: '' } as Record<string, unknown>)}
+            role="switch"
+            aria-checked={hideCableWhenOff}
+            checked={hideCableWhenOff}
+            aria-label="Hide VB-CABLE while Listen Together is off"
+            aria-describedby="cable-hide-desc"
+            onchange={(e) => onHideCableWhenOff((e.currentTarget as HTMLInputElement).checked)}
+          />
+        </label>
       </div>
     </section>
 

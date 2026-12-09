@@ -67,6 +67,16 @@ pub fn is_cable_render_device(
     dev_name.to_ascii_lowercase().contains("vb-audio virtual cable")
 }
 
+/// Returns `true` if the capture endpoint belongs to VB-CABLE (`CABLE Output`).
+pub fn is_cable_capture_device(
+    dev_id: &str,
+    dev_name: &str,
+    cable_capture_id: Option<&str>,
+) -> bool {
+    cable_capture_id == Some(dev_id)
+        || dev_name.to_ascii_lowercase().contains("vb-audio virtual cable")
+}
+
 /// Exponential-like retry delay in milliseconds after `failures` consecutive failures:
 /// `1s, 2s, 5s, 10s, 10s, ...`.
 pub fn backoff_ms(failures: u32) -> u64 {
@@ -922,6 +932,13 @@ mod tests {
         assert_eq!(derive_device_kind(Some("ROOT"), Some(9)), DeviceKind::Virtual);
         assert_eq!(derive_device_kind(Some("SWD"), Some(1)), DeviceKind::Virtual);
         assert_eq!(derive_device_kind(None, None), DeviceKind::Other);
+    }
+
+    #[test]
+    fn cable_capture_filter_matches_cable_output_only() {
+        assert!(is_cable_capture_device("x", "CABLE Output (VB-Audio Virtual Cable)", None));
+        assert!(is_cable_capture_device("cap-id", "Renamed mic", Some("cap-id")));
+        assert!(!is_cable_capture_device("nv", "Microfono (NVIDIA Broadcast)", Some("cap-id")));
     }
 
     #[test]
