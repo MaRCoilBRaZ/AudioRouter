@@ -6,3 +6,9 @@ node_modules/
 app/dist/
 app/.vite/
 
+
+# Local design and AI-agent tooling (not published)
+/.impeccable/
+/app/.impeccable/
+/DESIGN.md
+/PRODUCT.md
