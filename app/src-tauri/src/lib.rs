@@ -1,15 +1,23 @@
+mod instance;
+mod updates;
+
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ar_router::{Phase, Router, RouterOptions, RouterState};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent, Wry};
 use tauri_plugin_opener::OpenerExt;
+
+use crate::updates::{UpdateStatus, UpdateView, Updates};
 
 const TRAY_OFF_PNG: &[u8] = include_bytes!("../icons/tray-off.png");
 const TRAY_ON_PNG: &[u8] = include_bytes!("../icons/tray-on.png");
+/// Position of the "Restart to update" item in the tray menu, below the toggle and separator.
+const TRAY_UPDATE_ITEM_POS: usize = 2;
 
 struct TrayPresentation {
     is_on_icon: bool,
@@ -50,9 +58,20 @@ fn tray_presentation(state: &RouterState) -> TrayPresentation {
     }
 }
 
+/// Label of the tray item that installs a downloaded update, or `None` to hide the item.
+fn tray_update_label(view: &UpdateView) -> Option<String> {
+    (view.status == UpdateStatus::Ready).then(|| match &view.version {
+        Some(version) => format!("Restart to update to {version}"),
+        None => "Restart to update".to_string(),
+    })
+}
+
 struct TrayController {
     tray: TrayIcon,
-    toggle_item: MenuItem<tauri::Wry>,
+    menu: Menu<Wry>,
+    toggle_item: MenuItem<Wry>,
+    update_item: MenuItem<Wry>,
+    update_item_shown: AtomicBool,
     icon_off: Image<'static>,
     icon_on: Image<'static>,
 }
@@ -71,11 +90,63 @@ impl TrayController {
         let _ = self.toggle_item.set_text(pres.toggle_label);
         let _ = self.toggle_item.set_enabled(pres.toggle_enabled);
     }
+
+    /// Shows the "Restart to update" item while an update is ready. Main thread only.
+    fn update_updates(&self, view: &UpdateView) {
+        match tray_update_label(view) {
+            Some(label) => {
+                let _ = self.update_item.set_text(label);
+                if !self.update_item_shown.swap(true, Ordering::AcqRel) {
+                    let _ = self.menu.insert(&self.update_item, TRAY_UPDATE_ITEM_POS);
+                }
+            }
+            None => {
+                if self.update_item_shown.swap(false, Ordering::AcqRel) {
+                    let _ = self.menu.remove(&self.update_item);
+                }
+            }
+        }
+    }
 }
 
 struct AppState {
     router: Result<Router, String>,
     config_dir: PathBuf,
+}
+
+/// Runs the commands the installer passes (`--quit`, `--uninstall-cleanup`) without opening
+/// the app. Returns the exit code, or `None` to start Audio Router normally.
+pub fn installer_command() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+
+    let quit = has(instance::QUIT_ARG);
+    let cleanup = has(instance::UNINSTALL_CLEANUP_ARG);
+    if quit || cleanup {
+        if let Ok(exe) = std::env::current_exe() {
+            instance::quit_running_instance(&exe);
+        }
+        if cleanup && let Err(err) = ar_router::release_for_uninstall(resolve_config_dir()) {
+            eprintln!("Audio Router uninstall cleanup failed: {err:#}");
+            return Some(1);
+        }
+        return Some(0);
+    }
+    // Nothing to hand `--forward-quit` to: never open the app for it.
+    if has(instance::FORWARD_QUIT_ARG) && instance::running_instance_pid().is_none() {
+        return Some(0);
+    }
+    None
+}
+
+/// Quit from the tray (or from the installer): Listen Together off, previous output back.
+fn quit_app(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>()
+        && let Ok(router) = &state.router
+    {
+        let _ = router.shutdown();
+    }
+    app.exit(0);
 }
 
 #[derive(serde::Serialize)]
@@ -258,20 +329,65 @@ async fn app_info(app: AppHandle, state: State<'_, AppState>) -> Result<AppInfo,
     })
 }
 
+#[tauri::command]
+async fn get_update_state(updates: State<'_, Arc<Updates>>) -> Result<UpdateView, String> {
+    Ok(updates.view())
+}
+
+#[tauri::command]
+async fn check_for_updates(updates: State<'_, Arc<Updates>>) -> Result<UpdateView, String> {
+    let updates = Arc::clone(&updates);
+    Ok(updates.check().await)
+}
+
+#[tauri::command]
+async fn install_update(
+    resume_listen_together: bool,
+    updates: State<'_, Arc<Updates>>,
+) -> Result<(), String> {
+    let updates = Arc::clone(&updates);
+    tauri::async_runtime::spawn_blocking(move || updates.install(resume_listen_together))
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn set_auto_update_check(on: bool, updates: State<'_, Arc<Updates>>) -> Result<(), String> {
+    updates.set_auto_check(on)
+}
+
+#[tauri::command]
+async fn dismiss_update_notice(updates: State<'_, Arc<Updates>>) -> Result<(), String> {
+    updates.dismiss_updated_notice();
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main_window(app);
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if args.iter().any(|a| a == instance::FORWARD_QUIT_ARG) {
+                quit_app(app);
+            } else {
+                show_main_window(app);
+            }
         }))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            // `--forward-quit` is only for handing over to a running instance; if that one
+            // exited in the meantime there is nothing left to do.
+            if std::env::args().any(|a| a == instance::FORWARD_QUIT_ARG) {
+                std::process::exit(0);
+            }
+
             let icon_off = Image::from_bytes(TRAY_OFF_PNG)?.to_owned();
             let icon_on = Image::from_bytes(TRAY_ON_PNG)?.to_owned();
 
             let toggle_item =
                 MenuItem::with_id(app, "toggle", "Turn Listen Together on", true, None::<&str>)?;
             let separator = PredefinedMenuItem::separator(app)?;
+            let update_item = MenuItem::with_id(app, "update", "Restart to update", true, None::<&str>)?;
             let show_item = MenuItem::with_id(app, "show", "Show Audio Router", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit Audio Router", true, None::<&str>)?;
 
@@ -298,11 +414,13 @@ pub fn run() {
                     "show" => {
                         show_main_window(app);
                     }
+                    "update" => {
+                        // The window asks first if Listen Together is on.
+                        show_main_window(app);
+                        let _ = app.emit("update-install-request", ());
+                    }
                     "quit" => {
-                        if let Ok(router) = &app.state::<AppState>().router {
-                            let _ = router.shutdown();
-                        }
-                        app.exit(0);
+                        quit_app(app);
                     }
                     _ => {}
                 })
@@ -319,7 +437,10 @@ pub fn run() {
 
             let tray_ctrl = Arc::new(TrayController {
                 tray,
+                menu,
                 toggle_item,
+                update_item,
+                update_item_shown: AtomicBool::new(false),
                 icon_off,
                 icon_on,
             });
@@ -351,7 +472,46 @@ pub fn run() {
                 tray_ctrl.update(&initial);
             }
 
-            app.manage(AppState { router, config_dir });
+            let router_for_resume = router.as_ref().ok().cloned();
+            app.manage(AppState {
+                router,
+                config_dir: config_dir.clone(),
+            });
+
+            let emit_handle = app.handle().clone();
+            let tray_for_updates = Arc::clone(&tray_ctrl);
+            let exit_handle = app.handle().clone();
+            let updates = Updates::new(
+                app.handle().clone(),
+                config_dir,
+                Box::new(move |view: &UpdateView| {
+                    let _ = emit_handle.emit("update-state", view);
+                    let tray = Arc::clone(&tray_for_updates);
+                    let view = view.clone();
+                    let _ = emit_handle.run_on_main_thread(move || tray.update_updates(&view));
+                }),
+                // Right before the installer starts: put Windows audio back, then the usual
+                // Tauri cleanup the updater would otherwise run.
+                Arc::new(move || {
+                    if let Some(state) = exit_handle.try_state::<AppState>()
+                        && let Ok(router) = &state.router
+                    {
+                        let _ = router.shutdown();
+                    }
+                    exit_handle.cleanup_before_exit();
+                }),
+            );
+
+            // Listen Together was on before an update restart: turn it back on.
+            if updates.take_restart_marker()
+                && let Some(router) = router_for_resume
+            {
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = router.set_enabled(true);
+                });
+            }
+            updates.start_schedule();
+            app.manage(updates);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -378,7 +538,12 @@ pub fn run() {
             dismiss_notice,
             set_windows_default,
             open_config_dir,
-            app_info
+            app_info,
+            get_update_state,
+            check_for_updates,
+            install_update,
+            set_auto_update_check,
+            dismiss_update_notice
         ])
         .build(tauri::generate_context!())
         .expect("error while building Audio Router");
@@ -439,6 +604,44 @@ mod tests {
         let stopping = tray_presentation(&sample_state(Phase::Stopping, 0, 3));
         assert!(!stopping.is_on_icon);
         assert!(!stopping.toggle_enabled);
+    }
+
+    fn update_view(status: UpdateStatus, version: Option<&str>) -> UpdateView {
+        UpdateView {
+            status,
+            current_version: "0.1.0".to_string(),
+            version: version.map(str::to_string),
+            notes: None,
+            downloaded_pct: None,
+            error: None,
+            error_detail: None,
+            last_checked_unix_ms: None,
+            auto_check: true,
+            can_install: true,
+            updated_to: None,
+        }
+    }
+
+    #[test]
+    fn tray_update_item_only_while_an_update_is_ready() {
+        assert_eq!(
+            tray_update_label(&update_view(UpdateStatus::Ready, Some("0.1.1"))).as_deref(),
+            Some("Restart to update to 0.1.1")
+        );
+        assert_eq!(
+            tray_update_label(&update_view(UpdateStatus::Ready, None)).as_deref(),
+            Some("Restart to update")
+        );
+        for status in [
+            UpdateStatus::Idle,
+            UpdateStatus::Checking,
+            UpdateStatus::Downloading,
+            UpdateStatus::Available,
+            UpdateStatus::Installing,
+            UpdateStatus::Error,
+        ] {
+            assert_eq!(tray_update_label(&update_view(status, Some("0.1.1"))), None);
+        }
     }
 
     #[test]

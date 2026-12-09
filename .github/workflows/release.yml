@@ -1,0 +1,83 @@
+name: Release
+
+# Pushing a tag like v0.1.0 builds Audio Router and publishes a GitHub release with:
+#   AudioRouter_<version>_x64-setup.exe      installer (updates itself)
+#   AudioRouter_<version>_x64-setup.exe.sig  updater signature
+#   latest.json                              what installed copies check for updates
+#   AudioRouter_<version>_x64-portable.exe   portable copy (no installer, no self-update)
+# The tag must match "version" in app/src-tauri/tauri.conf.json.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches the app version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Get-Content app/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            Write-Error "Tag ${{ github.ref_name }} does not match version $version in tauri.conf.json"
+            exit 1
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+
+      - name: Read the release text
+        id: notes
+        shell: pwsh
+        run: |
+          $body = Get-Content .github/release-notes.md -Raw
+          $delimiter = "EOF_$([guid]::NewGuid().ToString('N'))"
+          "body<<$delimiter`n$body`n$delimiter" >> $env:GITHUB_OUTPUT
+
+      - name: Build and publish the release
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: app
+          tagName: ${{ github.ref_name }}
+          releaseName: Audio Router ${{ github.ref_name }}
+          releaseBody: ${{ steps.notes.outputs.body }}
+          generateReleaseNotes: true
+          releaseDraft: false
+          prerelease: false
+          releaseAssetNamePattern: "AudioRouter_[version]_[arch][setup][ext]"
+
+      - name: Upload the portable copy
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $name = "AudioRouter_${{ steps.version.outputs.version }}_x64-portable.exe"
+          Copy-Item target/release/audio-router.exe $name
+          gh release upload "${{ github.ref_name }}" $name --clobber

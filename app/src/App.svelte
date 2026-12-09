@@ -7,10 +7,12 @@
   import SettingsView from './components/SettingsView.svelte';
   import Sidebar, { type PageId } from './components/Sidebar.svelte';
   import SoundProfilesView from './components/SoundProfilesView.svelte';
+  import UpdateConfirmDialog from './components/UpdateConfirmDialog.svelte';
+  import UpdateNotice from './components/UpdateNotice.svelte';
   import { api } from './lib/api';
-  import { formatError } from './lib/format';
+  import { EXTERNAL_URLS, formatError } from './lib/format';
   import { getMockInitialUiOptions } from './lib/mock';
-  import type { AppInfo, RouterState } from './lib/types';
+  import type { AppInfo, RouterState, UpdateView } from './lib/types';
 
   const EMPTY_STATE: RouterState = {
     phase: 'off',
@@ -28,7 +30,7 @@
 
   const mockUi = api.isMock
     ? getMockInitialUiOptions()
-    : { view: 'home' as PageId, dialogAdd: false };
+    : { view: 'home' as PageId, dialogAdd: false, dialogUpdate: false };
 
   let activePage = $state<PageId>(mockUi.view);
   let routerState = $state<RouterState>(EMPTY_STATE);
@@ -37,6 +39,24 @@
   let commandError = $state<string | null>(null);
   let addDialogOpen = $state(mockUi.dialogAdd);
   let liveAnnouncement = $state('');
+  let update = $state<UpdateView | null>(null);
+  let updateConfirmOpen = $state(mockUi.dialogUpdate);
+  /** Update version the user dismissed with "Remind me later" (until Audio Router restarts). */
+  let updateLaterVersion = $state<string | null>(null);
+
+  function listenTogetherActive(): boolean {
+    return routerState.phase === 'on' || routerState.phase === 'starting';
+  }
+
+  /** "Restart to update" from the Home line, Settings or the tray menu. */
+  function requestUpdateInstall() {
+    if (update?.status !== 'ready') return;
+    if (listenTogetherActive()) {
+      updateConfirmOpen = true;
+    } else {
+      void runAction(() => api.installUpdate(false));
+    }
+  }
 
   let errorTimer: number | null = null;
   let lastAnnouncedSummary = '';
@@ -117,8 +137,25 @@
         // Non-fatal; fallback version remains visible in Settings.
       });
 
+    const unlistenUpdate = api.onUpdateState((next) => {
+      update = next;
+    });
+    const unlistenUpdateRequest = api.onUpdateInstallRequest(() => {
+      requestUpdateInstall();
+    });
+    void api
+      .getUpdateState()
+      .then((initial) => {
+        update = initial;
+      })
+      .catch(() => {
+        // Non-fatal; Settings shows "Loading…" for updates.
+      });
+
     return () => {
       unlisten();
+      unlistenUpdate();
+      unlistenUpdateRequest();
       if (errorTimer !== null) {
         window.clearTimeout(errorTimer);
         errorTimer = null;
@@ -187,6 +224,17 @@
             onDismiss={(id) => runAction(() => api.dismissNotice(id))}
             onAction={(deviceId) =>
               runAction(() => api.setWindowsDefault(deviceId))}
+          />
+
+          <UpdateNotice
+            view={update}
+            laterVersion={updateLaterVersion}
+            onInstall={requestUpdateInstall}
+            onDownload={() => runAction(() => api.openExternalUrl(EXTERNAL_URLS.releases))}
+            onLater={(version) => {
+              updateLaterVersion = version;
+            }}
+            onDismissUpdated={() => runAction(() => api.dismissUpdateNotice())}
           />
         </div>
 
@@ -284,6 +332,13 @@
             {info}
             onOpenConfigDir={() => runAction(() => api.openConfigDir())}
             onOpenUrl={(url) => runAction(() => api.openExternalUrl(url))}
+            {update}
+            onCheckUpdates={() =>
+              runAction(async () => {
+                await api.checkForUpdates();
+              })}
+            onInstallUpdate={requestUpdateInstall}
+            onAutoUpdateCheck={(on) => runAction(() => api.setAutoUpdateCheck(on))}
           />
         </div>
       {/if}
@@ -298,6 +353,18 @@
     addDialogOpen = false;
   }}
   onAdd={(id) => runAction(() => api.addDevice(id))}
+/>
+
+<UpdateConfirmDialog
+  open={updateConfirmOpen}
+  version={update?.version ?? null}
+  onCancel={() => {
+    updateConfirmOpen = false;
+  }}
+  onConfirm={() => {
+    updateConfirmOpen = false;
+    void runAction(() => api.installUpdate(true));
+  }}
 />
 
 <style>

@@ -87,3 +87,32 @@ export interface AppInfo {
   version: string;
   configDir: string;
 }
+
+export type UpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'upToDate'
+  | 'downloading'
+  | 'ready'
+  | 'available'
+  | 'installing'
+  | 'error';
+
+export interface UpdateView {
+  status: UpdateStatus;
+  currentVersion: string;
+  /** The newer version, when one was found. */
+  version: string | null;
+  notes: string | null;
+  downloadedPct: number | null;
+  /** What went wrong, in plain words. */
+  error: string | null;
+  /** The technical reason, for reporting a problem. */
+  errorDetail: string | null;
+  lastCheckedUnixMs: number | null;
+  autoCheck: boolean;
+  /** False for a portable copy, which can only link to the release page. */
+  canInstall: boolean;
+  /** Set after an update restart: the version that was just installed. */
+  updatedTo: string | null;
+}

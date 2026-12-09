@@ -433,8 +433,14 @@ impl ServiceRuntime {
         if rt.opts.manage_default_device {
             rt.recover_from_crash_if_needed();
         }
-        // The router always starts off: hide VB-CABLE now if the user wants it hidden.
-        if rt.config.hide_cable_when_off {
+        if rt.opts.prepare_uninstall {
+            // Leave VB-CABLE usable by other apps once Audio Router is gone.
+            if let Err(err) = rt.show_cable_endpoints(true) {
+                rt.logger
+                    .error(&format!("Failed to turn VB-CABLE back on for uninstall: {err:#}"));
+            }
+        } else if rt.hides_cable_when_off() {
+            // The router always starts off: hide VB-CABLE now if the user wants it hidden.
             rt.hide_cable_endpoints();
         }
         rt.sync_default_on_cable_notice();
@@ -1279,7 +1285,7 @@ impl ServiceRuntime {
             if created_backup {
                 let _ = remove_backup(&self.opts.config_dir);
             }
-            if self.config.hide_cable_when_off {
+            if self.hides_cable_when_off() {
                 self.hide_cable_endpoints();
             }
             self.phase = Phase::Off;
@@ -1309,7 +1315,7 @@ impl ServiceRuntime {
                 if created_backup {
                     let _ = remove_backup(&self.opts.config_dir);
                 }
-                if self.config.hide_cable_when_off {
+                if self.hides_cable_when_off() {
                     self.hide_cable_endpoints();
                 }
                 self.phase = Phase::Off;
@@ -1335,7 +1341,7 @@ impl ServiceRuntime {
                 if created_backup {
                     let _ = remove_backup(&self.opts.config_dir);
                 }
-                if self.config.hide_cable_when_off {
+                if self.hides_cable_when_off() {
                     self.hide_cable_endpoints();
                 }
                 self.retry_states.clear();
@@ -1396,7 +1402,7 @@ impl ServiceRuntime {
 
         // Hide VB-CABLE after the previous output is back (Windows would pick a fallback
         // default by itself if CABLE Input were still the default).
-        if self.config.hide_cable_when_off {
+        if self.hides_cable_when_off() {
             self.hide_cable_endpoints();
         }
 
@@ -1420,6 +1426,12 @@ impl ServiceRuntime {
         self.push_notice(NoticeKind::Error, MSG_CABLE_DISABLED.to_string(), None, None);
         let _ = self.disable_router();
         true
+    }
+
+    /// Whether VB-CABLE should be disabled while Listen Together is off. Never in uninstall
+    /// mode, which hands VB-CABLE back to Windows.
+    fn hides_cable_when_off(&self) -> bool {
+        self.config.hide_cable_when_off && !self.opts.prepare_uninstall
     }
 
     /// Disables every enabled VB-CABLE endpoint (used while Listen Together is off), after
@@ -1547,7 +1559,7 @@ impl ServiceRuntime {
             self.refresh_devices();
             let _ = self.restore_from_backup(false);
         }
-        if self.config.hide_cable_when_off {
+        if self.hides_cable_when_off() {
             self.hide_cable_endpoints();
         }
         if self.config_dirty_at.is_some() {

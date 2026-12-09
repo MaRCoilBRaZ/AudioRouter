@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { createMockApi } from './mock';
-import type { AppInfo, RouterState } from './types';
+import type { AppInfo, RouterState, UpdateView } from './types';
 
 export interface RouterApi {
   readonly isMock: boolean;
@@ -26,10 +26,43 @@ export interface RouterApi {
   appInfo(): Promise<AppInfo>;
   onState(cb: (state: RouterState) => void): () => void;
   openExternalUrl(url: string): Promise<void>;
+  getUpdateState(): Promise<UpdateView>;
+  checkForUpdates(): Promise<UpdateView>;
+  /** Installs the downloaded update; on success Audio Router closes and reopens. */
+  installUpdate(resumeListenTogether: boolean): Promise<void>;
+  setAutoUpdateCheck(on: boolean): Promise<void>;
+  dismissUpdateNotice(): Promise<void>;
+  onUpdateState(cb: (view: UpdateView) => void): () => void;
+  /** "Restart to update" chosen in the tray menu. */
+  onUpdateInstallRequest(cb: () => void): () => void;
 }
 
 function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+/** Subscribes to a backend event; the returned function unsubscribes. */
+function subscribe<T>(event: string, cb: (payload: T) => void): () => void {
+  let active = true;
+  let unlistenFn: (() => void) | null = null;
+  void listen<T>(event, (e) => {
+    if (active) {
+      cb(e.payload);
+    }
+  }).then((fn) => {
+    if (active) {
+      unlistenFn = fn;
+    } else {
+      fn();
+    }
+  });
+  return () => {
+    active = false;
+    if (unlistenFn) {
+      unlistenFn();
+      unlistenFn = null;
+    }
+  };
 }
 
 function createTauriApi(): RouterApi {
@@ -58,29 +91,16 @@ function createTauriApi(): RouterApi {
       invoke<void>('set_windows_default', { deviceId }),
     openConfigDir: () => invoke<void>('open_config_dir'),
     appInfo: () => invoke<AppInfo>('app_info'),
-    onState(cb) {
-      let active = true;
-      let unlistenFn: (() => void) | null = null;
-      void listen<RouterState>('router-state', (event) => {
-        if (active) {
-          cb(event.payload);
-        }
-      }).then((fn) => {
-        if (active) {
-          unlistenFn = fn;
-        } else {
-          fn();
-        }
-      });
-      return () => {
-        active = false;
-        if (unlistenFn) {
-          unlistenFn();
-          unlistenFn = null;
-        }
-      };
-    },
+    onState: (cb) => subscribe<RouterState>('router-state', cb),
     openExternalUrl: (url) => openUrl(url),
+    getUpdateState: () => invoke<UpdateView>('get_update_state'),
+    checkForUpdates: () => invoke<UpdateView>('check_for_updates'),
+    installUpdate: (resumeListenTogether) =>
+      invoke<void>('install_update', { resumeListenTogether }),
+    setAutoUpdateCheck: (on) => invoke<void>('set_auto_update_check', { on }),
+    dismissUpdateNotice: () => invoke<void>('dismiss_update_notice'),
+    onUpdateState: (cb) => subscribe<UpdateView>('update-state', cb),
+    onUpdateInstallRequest: (cb) => subscribe<null>('update-install-request', () => cb()),
   };
 }
 

@@ -30,12 +30,36 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
+    "publisher": "MaRCoilBRaZ",
+    "homepage": "https://github.com/MaRCoilBRaZ/AudioRouter",
+    "copyright": "Copyright (C) 2026 MaRCoilBRaZ. Licensed under GPL-3.0.",
+    "shortDescription": "Play Windows audio on several outputs at once",
+    "longDescription": "Audio Router plays the same Windows audio on several headphones and speakers at once, in sync.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "./windows/hooks.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA5OTYyRTI4NDAxQjFBMDUKUldRRkdodEFLQzZXQ2J2dzNncElmM29jOGNJUkp2UklBc0hzWlZvUzZ6S25wM3NxV1RQSWc2Tk4K",
+      "endpoints": [
+        "https://github.com/MaRCoilBRaZ/AudioRouter/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

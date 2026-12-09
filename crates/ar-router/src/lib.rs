@@ -249,6 +249,23 @@ impl Router {
     }
 }
 
+/// Puts Windows audio back the way it was before Audio Router, for the uninstaller.
+///
+/// Restores the previous default output if a crash left `default-backup.json` behind, then
+/// turns every VB-CABLE endpoint back on (Audio Router hides them while Listen Together is off
+/// and after Quit). Saved settings are not touched. Call it only when no other Audio Router
+/// instance is running.
+pub fn release_for_uninstall(config_dir: std::path::PathBuf) -> anyhow::Result<()> {
+    let opts = RouterOptions {
+        config_dir,
+        silent: true,
+        prepare_uninstall: true,
+        ..Default::default()
+    };
+    let router = Router::start(opts, Box::new(|_| {})).context("start router service")?;
+    router.shutdown()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

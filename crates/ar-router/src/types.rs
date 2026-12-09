@@ -8,6 +8,10 @@ pub struct RouterOptions {
     pub cable_capture_query: String,
     pub manage_default_device: bool,
     pub silent: bool,
+    /// Uninstall mode: after crash recovery the service turns every VB-CABLE endpoint back
+    /// on instead of hiding them, and never hides them again. See
+    /// [`crate::release_for_uninstall`].
+    pub prepare_uninstall: bool,
 }
 
 impl Default for RouterOptions {
@@ -21,6 +25,7 @@ impl Default for RouterOptions {
             cable_capture_query: "CABLE Output".to_string(),
             manage_default_device: true,
             silent: false,
+            prepare_uninstall: false,
         }
     }
 }

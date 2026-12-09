@@ -1,6 +1,6 @@
 <script lang="ts">
   import { EXTERNAL_URLS } from '../lib/format';
-  import type { AppInfo, CableStatus } from '../lib/types';
+  import type { AppInfo, CableStatus, UpdateView } from '../lib/types';
 
   interface Props {
     cable: CableStatus;
@@ -11,6 +11,10 @@
     info: AppInfo | null;
     onOpenConfigDir: () => void;
     onOpenUrl: (url: string) => void;
+    update: UpdateView | null;
+    onCheckUpdates: () => void;
+    onInstallUpdate: () => void;
+    onAutoUpdateCheck: (on: boolean) => void;
   }
 
   let {
@@ -22,7 +26,51 @@
     info,
     onOpenConfigDir,
     onOpenUrl,
+    update,
+    onCheckUpdates,
+    onInstallUpdate,
+    onAutoUpdateCheck,
   }: Props = $props();
+
+  function updateStatusText(v: UpdateView): string {
+    const version = v.version ?? '';
+    switch (v.status) {
+      case 'checking':
+        return 'Checking for updates…';
+      case 'downloading':
+        return v.downloadedPct !== null
+          ? `Downloading version ${version}… ${Math.round(v.downloadedPct)}%`
+          : `Downloading version ${version}…`;
+      case 'ready':
+        return `Version ${version} is ready to install.`;
+      case 'available':
+        return `Version ${version} is available.`;
+      case 'installing':
+        return `Installing version ${version}…`;
+      case 'upToDate':
+        return 'Audio Router is up to date.';
+      case 'error':
+        return v.error ?? 'Could not check for updates.';
+      case 'idle':
+      default:
+        return 'Not checked yet.';
+    }
+  }
+
+  function formatCheckedAt(ms: number): string {
+    const d = new Date(ms);
+    const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+    if (d.toDateString() === new Date().toDateString()) {
+      return `today at ${time}`;
+    }
+    return `${d.toLocaleDateString([], { day: 'numeric', month: 'short' })} at ${time}`;
+  }
+
+  const updateBusy = $derived(
+    update?.status === 'checking' ||
+      update?.status === 'downloading' ||
+      update?.status === 'installing',
+  );
 </script>
 
 <section class="page" aria-labelledby="settings-title">
@@ -99,6 +147,76 @@
             aria-label="Keep my communications microphone"
             aria-describedby="mic-guard-desc"
             onchange={(e) => onGuardCommsMic((e.currentTarget as HTMLInputElement).checked)}
+          />
+        </label>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="sec-updates">
+      <h2 id="sec-updates" class="silk">Updates</h2>
+      <div class="row-between">
+        <div class="update-status" aria-live="polite">
+          <div class="status-line">
+            {#if update?.status === 'error'}
+              <span class="dot missing" aria-hidden="true"></span>
+            {/if}
+            <span class:status-error={update?.status === 'error'}>
+              {update ? updateStatusText(update) : 'Loading…'}
+            </span>
+          </div>
+          {#if update?.status === 'error' && update.errorDetail}
+            <div class="status-sub status-detail">{update.errorDetail}</div>
+          {/if}
+          {#if update?.lastCheckedUnixMs && !updateBusy}
+            <div class="status-sub">Last checked {formatCheckedAt(update.lastCheckedUnixMs)}</div>
+          {/if}
+        </div>
+        {#if update?.status === 'ready' && update.canInstall}
+          <button type="button" class="outline-btn" onclick={onInstallUpdate}>
+            Restart to update
+          </button>
+        {:else if update?.status === 'available' && !update.canInstall}
+          <button
+            type="button"
+            class="outline-btn"
+            onclick={() => onOpenUrl(EXTERNAL_URLS.releases)}
+          >
+            Download
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="outline-btn"
+            disabled={!update || updateBusy}
+            onclick={onCheckUpdates}
+          >
+            Check now
+          </button>
+        {/if}
+      </div>
+      <div class="row-between">
+        <p class="body-copy setting-copy" id="update-auto-desc">
+          {#if update && !update.canInstall}
+            This is the portable copy, so it can't update itself. Audio Router
+            tells you when a new version is out; install it from the release page
+            to get updates automatically.
+          {:else}
+            Look for a new version on GitHub when Audio Router starts and once a
+            day, and download it in the background. It installs only when you
+            choose Restart to update.
+          {/if}
+        </p>
+        <label class="sw-label">
+          <input
+            type="checkbox"
+            {...({ switch: '' } as Record<string, unknown>)}
+            role="switch"
+            aria-checked={update?.autoCheck ?? true}
+            checked={update?.autoCheck ?? true}
+            disabled={!update}
+            aria-label="Check for updates automatically"
+            aria-describedby="update-auto-desc"
+            onchange={(e) => onAutoUpdateCheck((e.currentTarget as HTMLInputElement).checked)}
           />
         </label>
       </div>
@@ -300,7 +418,50 @@
     transition: background-color var(--snap);
   }
 
-  .outline-btn:hover {
+  .outline-btn:hover:not(:disabled) {
     background: var(--panel-2);
+  }
+
+  .outline-btn:disabled {
+    border-color: var(--rule);
+    color: var(--muted);
+    cursor: not-allowed;
+  }
+
+  .update-status {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .update-status .status-line {
+    align-items: baseline;
+  }
+
+  .update-status .dot {
+    flex: 0 0 8px;
+    align-self: center;
+  }
+
+  .status-error {
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .status-sub {
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  .status-detail {
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+
+  .sw-label input[type='checkbox']:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 </style>

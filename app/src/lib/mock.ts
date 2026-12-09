@@ -1,4 +1,69 @@
-import type { AvailableDevice, DeviceView, RouterState } from './types';
+import type {
+  AvailableDevice,
+  DeviceView,
+  RouterState,
+  UpdateStatus,
+  UpdateView,
+} from './types';
+
+export type UpdateScenarioName =
+  | 'idle'
+  | 'uptodate'
+  | 'checking'
+  | 'downloading'
+  | 'ready'
+  | 'available'
+  | 'installing'
+  | 'error'
+  | 'updated';
+
+function buildUpdateScenario(name: UpdateScenarioName): UpdateView {
+  const base: UpdateView = {
+    status: 'idle',
+    currentVersion: '0.1.0',
+    version: null,
+    notes: null,
+    downloadedPct: null,
+    error: null,
+    errorDetail: null,
+    lastCheckedUnixMs: null,
+    autoCheck: true,
+    canInstall: true,
+    updatedTo: null,
+  };
+  const checked = Date.now() - 4 * 60 * 1000;
+  const statusFor: Record<UpdateScenarioName, UpdateStatus> = {
+    idle: 'idle',
+    uptodate: 'upToDate',
+    checking: 'checking',
+    downloading: 'downloading',
+    ready: 'ready',
+    available: 'available',
+    installing: 'installing',
+    error: 'error',
+    updated: 'upToDate',
+  };
+  const view: UpdateView = { ...base, status: statusFor[name] };
+  if (name !== 'idle' && name !== 'checking') {
+    view.lastCheckedUnixMs = checked;
+  }
+  if (['downloading', 'ready', 'available', 'installing'].includes(name)) {
+    view.version = '0.1.1';
+  }
+  if (name === 'downloading') view.downloadedPct = 42;
+  if (name === 'available') view.canInstall = false;
+  if (name === 'error') {
+    view.error =
+      "Couldn't check for updates. Check your internet connection, then try again.";
+    view.errorDetail =
+      'error sending request for url (https://github.com/MaRCoilBRaZ/AudioRouter/releases/latest/download/latest.json)';
+  }
+  if (name === 'updated') {
+    view.currentVersion = '0.1.1';
+    view.updatedTo = '0.1.1';
+  }
+  return view;
+}
 
 export type ScenarioName =
   | 'on'
@@ -13,9 +78,10 @@ export type MockViewParam = 'home' | 'profiles' | 'settings';
 export function getMockInitialUiOptions(): {
   view: MockViewParam;
   dialogAdd: boolean;
+  dialogUpdate: boolean;
 } {
   if (typeof window === 'undefined') {
-    return { view: 'home', dialogAdd: false };
+    return { view: 'home', dialogAdd: false, dialogUpdate: false };
   }
   const params = new URLSearchParams(window.location.search);
   const rawView = params.get('view');
@@ -24,6 +90,7 @@ export function getMockInitialUiOptions(): {
   return {
     view,
     dialogAdd: params.get('dialog') === 'add',
+    dialogUpdate: params.get('dialog') === 'update',
   };
 }
 
@@ -371,6 +438,17 @@ export function createMockApi() {
   let nextNoticeId =
     state.notices.reduce((max, n) => Math.max(max, n.id), 0) + 1;
 
+  let update: UpdateView = buildUpdateScenario(
+    (params.get('update') ?? 'idle') as UpdateScenarioName,
+  );
+  const updateListeners = new Set<(v: UpdateView) => void>();
+  function emitUpdate() {
+    const snapshot = structuredClone(update);
+    for (const cb of updateListeners) {
+      cb(snapshot);
+    }
+  }
+
   const listeners = new Set<(s: RouterState) => void>();
   let phaseTimer: number | null = null;
   const testTimers = new Map<string, number>();
@@ -633,6 +711,53 @@ export function createMockApi() {
 
     async openExternalUrl(url: string): Promise<void> {
       window.open(url, '_blank', 'noopener,noreferrer');
+    },
+
+    async getUpdateState(): Promise<UpdateView> {
+      return structuredClone(update);
+    },
+
+    async checkForUpdates(): Promise<UpdateView> {
+      update = { ...update, status: 'checking', error: null };
+      emitUpdate();
+      await new Promise((resolve) => window.setTimeout(resolve, 700));
+      update = {
+        ...update,
+        status: 'upToDate',
+        version: null,
+        lastCheckedUnixMs: Date.now(),
+      };
+      emitUpdate();
+      return structuredClone(update);
+    },
+
+    async installUpdate(_resumeListenTogether: boolean): Promise<void> {
+      if (update.status !== 'ready') {
+        throw new Error('No update is ready to install.');
+      }
+      update = { ...update, status: 'installing' };
+      emitUpdate();
+    },
+
+    async setAutoUpdateCheck(on: boolean): Promise<void> {
+      update = { ...update, autoCheck: on };
+      emitUpdate();
+    },
+
+    async dismissUpdateNotice(): Promise<void> {
+      update = { ...update, updatedTo: null };
+      emitUpdate();
+    },
+
+    onUpdateState(cb: (v: UpdateView) => void): () => void {
+      updateListeners.add(cb);
+      return () => {
+        updateListeners.delete(cb);
+      };
+    },
+
+    onUpdateInstallRequest(_cb: () => void): () => void {
+      return () => {};
     },
   };
 }
