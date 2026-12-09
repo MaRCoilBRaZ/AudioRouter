@@ -25,12 +25,16 @@ serde_json = { workspace = true }
 tauri = { version = "2.13", features = ["tray-icon", "image-png"] }
 tauri-plugin-opener = "2.7"
 tauri-plugin-single-instance = "2.5"
-tauri-plugin-updater = "2.14"
+# Updates: GitHub API + installer download over HTTPS with Windows' own TLS (SChannel).
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "system-proxy"] }
+semver = "1"
+sha2 = "0.11"
 
 [dependencies.windows]
 workspace = true
 features = [
     "Win32_Foundation",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]

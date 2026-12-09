@@ -1,10 +1,10 @@
 name: Release
 
 # Pushing a tag like v0.1.0 builds Audio Router and publishes a GitHub release with:
-#   AudioRouter_<version>_x64-setup.exe      installer (updates itself)
-#   AudioRouter_<version>_x64-setup.exe.sig  updater signature
-#   latest.json                              what installed copies check for updates
+#   AudioRouter_<version>_x64-setup.exe      installer; installed copies update themselves
+#                                            with this file (found through the GitHub API)
 #   AudioRouter_<version>_x64-portable.exe   portable copy (no installer, no self-update)
+# No signing key is needed: updates are checked against the SHA-256 GitHub publishes.
 # The tag must match "version" in app/src-tauri/tauri.conf.json.
 
 on:
@@ -61,8 +61,6 @@ jobs:
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: app
           tagName: ${{ github.ref_name }}
@@ -72,6 +70,8 @@ jobs:
           releaseDraft: false
           prerelease: false
           releaseAssetNamePattern: "AudioRouter_[version]_[arch][setup][ext]"
+          # The app finds updates through the GitHub API, not tauri-plugin-updater.
+          uploadUpdaterJson: false
 
       - name: Upload the portable copy
         shell: pwsh

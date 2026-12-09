@@ -373,7 +373,6 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             // `--forward-quit` is only for handing over to a running instance; if that one
             // exited in the meantime there is nothing left to do.
@@ -491,7 +490,7 @@ pub fn run() {
                     let _ = emit_handle.run_on_main_thread(move || tray.update_updates(&view));
                 }),
                 // Right before the installer starts: put Windows audio back, then the usual
-                // Tauri cleanup the updater would otherwise run.
+                // Tauri cleanup before the process exits.
                 Arc::new(move || {
                     if let Some(state) = exit_handle.try_state::<AppState>()
                         && let Ok(router) = &state.router

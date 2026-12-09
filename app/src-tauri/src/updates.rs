@@ -1,20 +1,42 @@
-//! Updates from GitHub Releases with tauri-plugin-updater.
+//! Updates from GitHub Releases, without a signing key.
 //!
 //! Audio Router checks 15 s after it starts and then once a day (if the user leaves automatic
-//! checks on), downloads a new version in the background and offers "Restart to update". The
-//! update runs the NSIS installer in passive mode, which starts Audio Router again when done.
+//! checks on). It asks the GitHub API for the latest release, and on an installed copy it
+//! downloads the x64 installer over HTTPS in the background, checks its size and the SHA-256
+//! digest GitHub publishes for it, and offers "Restart to update". The update runs the NSIS
+//! installer in passive mode, which starts Audio Router again when done.
+//!
+//! There is deliberately no update signing key: nothing can be lost that would stop installed
+//! copies from updating. Trust comes from HTTPS and the GitHub release itself.
+//!
 //! A portable copy (no `uninstall.exe` next to the exe) cannot update itself: it only says a
 //! new version is available and links to the release.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::AppHandle;
-use tauri_plugin_updater::{Update, UpdaterExt};
+
+/// The latest published release (drafts and pre-releases are not returned).
+const RELEASES_API: &str = "https://api.github.com/repos/MaRCoilBRaZ/AudioRouter/releases/latest";
+/// Testing only: another URL that answers like [`RELEASES_API`]. Plain `http` is accepted for
+/// loopback addresses only.
+const UPDATE_URL_ENV: &str = "AUDIO_ROUTER_UPDATE_URL";
+/// The release asset to install, as the release workflow names it.
+const SETUP_SUFFIX: &str = "_x64-setup.exe";
+/// Under `%TEMP%`; emptied before each download.
+const DOWNLOAD_DIR: &str = "AudioRouter-update";
+/// NSIS installer arguments, as tauri-plugin-updater passes them: passive (progress only),
+/// update mode (keeps the old version's uninstaller from running), restart the app at the end.
+const INSTALLER_ARGS: &str = "/P /UPDATE /R";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const API_TIMEOUT: Duration = Duration::from_secs(30);
 
 const SETTINGS_FILE: &str = "updates.json";
 const RESTART_MARKER_FILE: &str = "update-restart.json";
@@ -109,10 +131,11 @@ pub type ChangeCallback = Box<dyn Fn(&UpdateView) + Send + Sync>;
 /// Runs right before the installer starts and this process exits.
 pub type BeforeExit = Arc<dyn Fn() + Send + Sync>;
 
+/// A downloaded and verified installer.
 #[derive(Clone)]
 struct Pending {
-    update: Update,
-    bytes: Arc<Vec<u8>>,
+    version: String,
+    path: PathBuf,
 }
 
 struct Inner {
@@ -126,7 +149,6 @@ pub struct Updates {
     config_dir: PathBuf,
     on_change: ChangeCallback,
     before_exit: BeforeExit,
-    before_exit_ran: Arc<AtomicBool>,
     inner: Mutex<Inner>,
 }
 
@@ -156,7 +178,6 @@ impl Updates {
             config_dir,
             on_change,
             before_exit,
-            before_exit_ran: Arc::new(AtomicBool::new(false)),
             inner: Mutex::new(Inner {
                 view,
                 pending: None,
@@ -229,24 +250,12 @@ impl Updates {
     }
 
     async fn check_and_download(&self) -> Result<(), Failure> {
-        let before_exit = Arc::clone(&self.before_exit);
-        let ran = Arc::clone(&self.before_exit_ran);
-        let updater = self
-            .app
-            .updater_builder()
-            .on_before_exit(move || {
-                ran.store(true, Ordering::SeqCst);
-                before_exit();
-            })
-            .build()
-            .map_err(|e| Failure::new(CHECK_FAILED, e))?;
+        let current = self.view().current_version;
+        let client = http_client(&current).map_err(|e| Failure::new(CHECK_FAILED, e))?;
+        let release = fetch_latest_release(&client).await?;
 
-        let found = updater
-            .check()
-            .await
-            .map_err(|e| Failure::new(CHECK_FAILED, e))?;
-
-        let Some(update) = found else {
+        let newer = release.as_ref().filter(|r| is_newer(&r.version, &current));
+        let Some(release) = newer else {
             self.modify(|g| {
                 g.pending = None;
                 g.view.status = UpdateStatus::UpToDate;
@@ -257,66 +266,104 @@ impl Updates {
             return Ok(());
         };
 
-        let version = update.version.clone();
-        let can_install = {
+        let version = release.version.to_string();
+        let download = {
             let mut g = self.lock();
             g.view.version = Some(version.clone());
-            g.view.notes = update.body.clone();
+            g.view.notes = release.notes.clone();
             if g
                 .pending
                 .as_ref()
-                .is_some_and(|p| p.update.version == version)
+                .is_some_and(|p| p.version == version && p.path.is_file())
             {
                 g.view.status = UpdateStatus::Ready;
-                None
+                false
             } else if g.view.can_install {
                 g.pending = None;
                 g.view.status = UpdateStatus::Downloading;
                 g.view.downloaded_pct = Some(0.0);
-                Some(true)
+                true
             } else {
                 g.view.status = UpdateStatus::Available;
-                Some(false)
+                false
             }
         };
         self.publish();
-        if can_install != Some(true) {
+        if !download {
             return Ok(());
         }
 
-        let mut received: u64 = 0;
-        let mut last_pct: i64 = -1;
-        let bytes = update
-            .download(
-                |chunk, total| {
-                    received += chunk as u64;
-                    if let Some(total) = total.filter(|t| *t > 0) {
-                        let pct = (received.saturating_mul(100) / total).min(100) as i64;
-                        if pct != last_pct {
-                            last_pct = pct;
-                            self.modify(|g| g.view.downloaded_pct = Some(pct as f32));
-                        }
-                    }
-                },
-                || {},
-            )
+        let download_failed = format!("Couldn't download Audio Router {version}. Try again later.");
+        let Some(asset) = release.setup.as_ref() else {
+            return Err(Failure::new(
+                download_failed,
+                format!("the release has no *{SETUP_SUFFIX} file"),
+            ));
+        };
+        let path = self
+            .download(&client, asset, &version)
             .await
-            .map_err(|e| {
-                Failure::new(
-                    format!("Couldn't download Audio Router {version}. Try again later."),
-                    e,
-                )
-            })?;
+            .map_err(|detail| Failure::new(download_failed, detail))?;
 
         self.modify(|g| {
-            g.pending = Some(Pending {
-                update,
-                bytes: Arc::new(bytes),
-            });
+            g.pending = Some(Pending { version, path });
             g.view.status = UpdateStatus::Ready;
             g.view.downloaded_pct = None;
         });
         Ok(())
+    }
+
+    /// Downloads the installer to `%TEMP%\AudioRouter-update`, checking size and SHA-256.
+    async fn download(
+        &self,
+        client: &reqwest::Client,
+        asset: &SetupAsset,
+        version: &str,
+    ) -> Result<PathBuf, String> {
+        let url = reqwest::Url::parse(&asset.url).map_err(|e| format!("bad download URL: {e}"))?;
+        if !is_allowed_url(&url) {
+            return Err(format!("refused a download URL that is not HTTPS: {url}"));
+        }
+
+        let dir = std::env::temp_dir().join(DOWNLOAD_DIR);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        // The file name comes from the parsed version, never from the server.
+        let path = dir.join(format!("AudioRouter_{version}{SETUP_SUFFIX}"));
+        let part = dir.join(format!("AudioRouter_{version}{SETUP_SUFFIX}.part"));
+
+        let mut response = client
+            .get(url)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| e.to_string())?;
+        let total = response.content_length().unwrap_or(asset.size).max(1);
+
+        let mut file = fs::File::create(&part).map_err(|e| format!("create {}: {e}", part.display()))?;
+        let mut hasher = Sha256::new();
+        let mut received: u64 = 0;
+        let mut last_pct: i64 = -1;
+        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+            file.write_all(&chunk).map_err(|e| format!("write {}: {e}", part.display()))?;
+            hasher.update(&chunk);
+            received += chunk.len() as u64;
+            let pct = (received.saturating_mul(100) / total).min(100) as i64;
+            if pct != last_pct {
+                last_pct = pct;
+                self.modify(|g| g.view.downloaded_pct = Some(pct as f32));
+            }
+        }
+        file.flush().map_err(|e| format!("write {}: {e}", part.display()))?;
+        drop(file);
+
+        let verified = verify_download(received, &hasher.finalize(), asset);
+        if let Err(detail) = verified {
+            let _ = fs::remove_file(&part);
+            return Err(detail);
+        }
+        fs::rename(&part, &path).map_err(|e| format!("rename {}: {e}", part.display()))?;
+        Ok(path)
     }
 
     /// Installs the downloaded update. On success this process ends: the installer replaces
@@ -327,7 +374,8 @@ impl Updates {
             if g.busy {
                 return Err("Audio Router is still checking for updates. Try again in a moment.".into());
             }
-            let Some(pending) = g.pending.clone() else {
+            let Some(pending) = g.pending.clone().filter(|p| p.path.is_file()) else {
+                g.pending = None;
                 return Err("No update is ready to install.".into());
             };
             g.busy = true;
@@ -343,27 +391,15 @@ impl Updates {
         };
         let _ = write_restart_marker(&self.config_dir, &marker);
 
-        // On Windows this runs `before_exit`, starts the installer and exits the process.
-        let result = pending.update.install(pending.bytes.as_slice());
-
-        if self.before_exit_ran.load(Ordering::SeqCst) {
-            // The router has already shut down, so this instance cannot carry on: start a
-            // fresh one (it turns Listen Together back on from the marker if it was on).
-            self.app.restart();
+        // Puts Windows audio back and runs the usual Tauri cleanup before the installer starts
+        // (its first step closes any running Audio Router).
+        (self.before_exit)();
+        if launch_installer(&pending.path).is_ok() {
+            std::process::exit(0);
         }
-        remove_restart_marker(&self.config_dir);
-        let detail = match result {
-            Ok(()) => "the installer did not start".to_string(),
-            Err(e) => e.to_string(),
-        };
-        let msg = "Couldn't install the update.".to_string();
-        self.modify(|g| {
-            g.busy = false;
-            g.view.status = UpdateStatus::Error;
-            g.view.error = Some(msg.clone());
-            g.view.error_detail = Some(detail.clone());
-        });
-        Err(format!("{msg} ({detail})"))
+        // The router has already shut down, so this instance cannot carry on: start a fresh
+        // one (it turns Listen Together back on from the marker if it was on).
+        self.app.restart();
     }
 
     pub fn set_auto_check(&self, on: bool) -> Result<(), String> {
@@ -417,6 +453,170 @@ fn evaluate_restart_marker(
     (marker.resume_listen_together, updated_to)
 }
 
+/// The latest release, as far as updates care.
+#[derive(Debug, Clone, PartialEq)]
+struct Release {
+    version: semver::Version,
+    notes: Option<String>,
+    /// Missing if the release has no x64 installer.
+    setup: Option<SetupAsset>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SetupAsset {
+    url: String,
+    size: u64,
+    /// Lowercase hex, from the `digest` GitHub computes for every release asset.
+    sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseJson {
+    tag_name: String,
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<AssetJson>,
+}
+
+#[derive(Deserialize)]
+struct AssetJson {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+    digest: Option<String>,
+}
+
+/// Parses a GitHub "latest release" answer.
+fn parse_release(json: &str) -> Result<Release, String> {
+    let raw: ReleaseJson =
+        serde_json::from_str(json).map_err(|e| format!("unexpected answer from GitHub: {e}"))?;
+    let tag = raw.tag_name.trim();
+    let tag = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+    let version = semver::Version::parse(tag)
+        .map_err(|e| format!("release tag {:?} is not a version: {e}", raw.tag_name))?;
+    let setup = raw
+        .assets
+        .into_iter()
+        .find(|a| a.name.ends_with(SETUP_SUFFIX))
+        .map(|a| SetupAsset {
+            url: a.browser_download_url,
+            size: a.size,
+            sha256: a.digest.as_deref().and_then(parse_sha256_digest),
+        });
+    let notes = raw.body.map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+    Ok(Release { version, notes, setup })
+}
+
+/// `sha256:<64 hex digits>` → lowercase hex. Other algorithms are ignored.
+fn parse_sha256_digest(digest: &str) -> Option<String> {
+    let hex = digest.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
+}
+
+fn is_newer(candidate: &semver::Version, current: &str) -> bool {
+    match semver::Version::parse(current) {
+        Ok(current) => *candidate > current,
+        Err(_) => false,
+    }
+}
+
+/// HTTPS anywhere; plain HTTP only to this computer (local tests).
+fn is_allowed_url(url: &reqwest::Url) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+        _ => false,
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn verify_download(received: u64, sha256: &[u8], asset: &SetupAsset) -> Result<(), String> {
+    if received != asset.size {
+        return Err(format!(
+            "the download is incomplete ({received} of {} bytes)",
+            asset.size
+        ));
+    }
+    if let Some(expected) = &asset.sha256 {
+        let actual = to_hex(sha256);
+        if &actual != expected {
+            return Err(format!(
+                "the downloaded file is damaged (SHA-256 {actual}, expected {expected})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn http_client(current_version: &str) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(format!("AudioRouter/{current_version}"))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        // GitHub sends downloads to another host; never follow a redirect to plain HTTP.
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many redirects")
+            } else if is_allowed_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("refused a redirect that is not HTTPS")
+            }
+        }))
+        .build()
+}
+
+/// Asks GitHub for the latest release. `None` when the project has no release yet.
+async fn fetch_latest_release(client: &reqwest::Client) -> Result<Option<Release>, Failure> {
+    let endpoint = std::env::var(UPDATE_URL_ENV)
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| RELEASES_API.to_string());
+    let url = reqwest::Url::parse(&endpoint).map_err(|e| Failure::new(CHECK_FAILED, e))?;
+    if !is_allowed_url(&url) {
+        return Err(Failure::new(CHECK_FAILED, format!("refused update URL {url}")));
+    }
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .timeout(API_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| Failure::new(CHECK_FAILED, e))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let response = response
+        .error_for_status()
+        .map_err(|e| Failure::new(CHECK_FAILED, e))?;
+    let text = response.text().await.map_err(|e| Failure::new(CHECK_FAILED, e))?;
+    parse_release(&text)
+        .map(Some)
+        .map_err(|detail| Failure::new(CHECK_FAILED, detail))
+}
+
+/// Starts the installer the way Explorer would (so Windows can ask for elevation if an
+/// installer ever needs it).
+fn launch_installer(path: &Path) -> Result<(), String> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+    use windows::core::{HSTRING, PCWSTR, w};
+
+    let file = HSTRING::from(path.as_os_str());
+    let args = HSTRING::from(INSTALLER_ARGS);
+    let result = unsafe { ShellExecuteW(None, w!("open"), &file, &args, PCWSTR::null(), SW_SHOW) };
+    let code = result.0 as isize;
+    if code <= 32 {
+        Err(format!("ShellExecuteW failed with code {code}"))
+    } else {
+        Ok(())
+    }
+}
+
 /// The NSIS installer puts `uninstall.exe` next to the app; a portable copy has none.
 fn is_installed_copy() -> bool {
     std::env::current_exe()
@@ -451,6 +651,7 @@ fn write_restart_marker(config_dir: &Path, marker: &RestartMarker) -> std::io::R
     fs::write(config_dir.join(RESTART_MARKER_FILE), json)
 }
 
+#[cfg(test)]
 fn remove_restart_marker(config_dir: &Path) {
     let _ = fs::remove_file(config_dir.join(RESTART_MARKER_FILE));
 }
@@ -537,5 +738,99 @@ mod tests {
         assert!(json.contains("\"currentVersion\":\"0.1.0\""), "{json}");
         assert!(json.contains("\"lastCheckedUnixMs\":1"), "{json}");
         assert!(json.contains("\"canInstall\":false"), "{json}");
+    }
+
+    const DIGEST: &str = "852e5cfc83cd7207d00ea3db304c0edebb9fac3b5d3c02691576bc0fb8962d9f";
+
+    fn release_json(tag: &str, assets: &str) -> String {
+        format!(r#"{{"tag_name":"{tag}","body":"  Fixes.  ","draft":false,"assets":[{assets}]}}"#)
+    }
+
+    fn asset_json(name: &str, digest: &str) -> String {
+        format!(
+            r#"{{"name":"{name}","browser_download_url":"https://github.com/o/r/releases/download/v1/{name}","size":3855750,"digest":{digest}}}"#
+        )
+    }
+
+    #[test]
+    fn release_picks_the_x64_installer_and_its_digest() {
+        let assets = [
+            asset_json("AudioRouter_0.2.0_x64-portable.exe", "null"),
+            asset_json("AudioRouter_0.2.0_x64-setup.exe", &format!("\"sha256:{}\"", DIGEST.to_uppercase())),
+        ]
+        .join(",");
+        let r = parse_release(&release_json("v0.2.0", &assets)).unwrap();
+        assert_eq!(r.version, semver::Version::new(0, 2, 0));
+        assert_eq!(r.notes.as_deref(), Some("Fixes."));
+        let setup = r.setup.unwrap();
+        assert!(setup.url.ends_with("AudioRouter_0.2.0_x64-setup.exe"));
+        assert_eq!(setup.size, 3855750);
+        assert_eq!(setup.sha256.as_deref(), Some(DIGEST));
+    }
+
+    #[test]
+    fn release_without_installer_or_digest_still_parses() {
+        let r = parse_release(&release_json("0.3.1", &asset_json("notes.txt", "null"))).unwrap();
+        assert_eq!(r.version, semver::Version::new(0, 3, 1));
+        assert_eq!(r.setup, None);
+
+        let r = parse_release(&release_json("v0.3.1", &asset_json("A_0.3.1_x64-setup.exe", "null"))).unwrap();
+        assert_eq!(r.setup.unwrap().sha256, None);
+    }
+
+    #[test]
+    fn bad_release_tag_is_an_error() {
+        assert!(parse_release(&release_json("latest", "")).is_err());
+        assert!(parse_release("not json").is_err());
+    }
+
+    #[test]
+    fn digest_must_be_sha256_hex() {
+        assert_eq!(parse_sha256_digest(&format!("sha256:{DIGEST}")).as_deref(), Some(DIGEST));
+        assert_eq!(parse_sha256_digest(&format!("sha512:{DIGEST}")), None);
+        assert_eq!(parse_sha256_digest("sha256:1234"), None);
+        assert_eq!(parse_sha256_digest(&format!("sha256:{}zz", &DIGEST[..62])), None);
+    }
+
+    #[test]
+    fn only_strictly_newer_versions_count() {
+        let v = |s: &str| semver::Version::parse(s).unwrap();
+        assert!(is_newer(&v("0.1.1"), "0.1.0"));
+        assert!(is_newer(&v("0.10.0"), "0.9.9"));
+        assert!(is_newer(&v("1.0.0"), "0.99.0"));
+        assert!(!is_newer(&v("0.1.0"), "0.1.0"));
+        assert!(!is_newer(&v("0.0.9"), "0.1.0"));
+        assert!(!is_newer(&v("0.2.0"), "not a version"));
+    }
+
+    #[test]
+    fn only_https_or_local_http_urls_are_allowed() {
+        let ok = |s: &str| is_allowed_url(&reqwest::Url::parse(s).unwrap());
+        assert!(ok("https://github.com/x"));
+        assert!(ok("https://release-assets.githubusercontent.com/x"));
+        assert!(ok("http://127.0.0.1:8765/x"));
+        assert!(ok("http://localhost:8765/x"));
+        assert!(!ok("http://github.com/x"));
+        assert!(!ok("http://127.0.0.2/x"));
+        assert!(!ok("ftp://github.com/x"));
+        assert!(!ok("file:///C:/x.exe"));
+    }
+
+    #[test]
+    fn download_is_checked_for_size_and_sha256() {
+        let data = b"hello";
+        let hash = Sha256::digest(data);
+        let expected = to_hex(&hash);
+        assert_eq!(expected, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+        let asset = SetupAsset {
+            url: "https://github.com/x".into(),
+            size: 5,
+            sha256: Some(expected),
+        };
+        assert!(verify_download(5, &hash, &asset).is_ok());
+        assert!(verify_download(4, &hash, &asset).is_err());
+        assert!(verify_download(5, &Sha256::digest(b"hellO"), &asset).is_err());
+        let no_digest = SetupAsset { sha256: None, ..asset };
+        assert!(verify_download(5, &Sha256::digest(b"hellO"), &no_digest).is_ok());
     }
 }

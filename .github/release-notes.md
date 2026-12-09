@@ -6,5 +6,3 @@
 Audio Router needs Windows 10 or 11 and [VB-CABLE](https://vb-audio.com/Cable/) (free).
 
 The installer is not code-signed, so Windows SmartScreen may warn you the first time: choose **More info → Run anyway**.
-
-`latest.json` and the `.sig` file are used by the automatic updates; you don't need to download them.
