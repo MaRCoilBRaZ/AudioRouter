@@ -22,6 +22,7 @@
     devices: [],
     available: [],
     notices: [],
+    guardCommsMic: true,
   };
 
   const mockUi = api.isMock
@@ -275,6 +276,8 @@
         <div class="page-scroll">
           <SettingsView
             cable={routerState.cable}
+            guardCommsMic={routerState.guardCommsMic}
+            onGuardCommsMic={(on) => runAction(() => api.setGuardCommsMic(on))}
             {info}
             onOpenConfigDir={() => runAction(() => api.openConfigDir())}
             onOpenUrl={(url) => runAction(() => api.openExternalUrl(url))}

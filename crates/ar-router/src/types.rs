@@ -151,4 +151,6 @@ pub struct RouterState {
     pub devices: Vec<DeviceView>,
     pub available: Vec<AvailableDevice>,
     pub notices: Vec<Notice>,
+    /// Whether the communications microphone is switched back when a Bluetooth device takes it.
+    pub guard_comms_mic: bool,
 }

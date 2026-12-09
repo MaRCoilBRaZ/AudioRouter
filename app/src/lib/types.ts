@@ -79,6 +79,7 @@ export interface RouterState {
   devices: DeviceView[];
   available: AvailableDevice[];
   notices: Notice[];
+  guardCommsMic: boolean;
 }
 
 export interface AppInfo {

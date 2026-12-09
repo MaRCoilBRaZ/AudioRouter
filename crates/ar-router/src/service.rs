@@ -23,9 +23,9 @@ use crate::config::{
 };
 use crate::logger::RouterLogger;
 use crate::logic::{
-    ActiveDeviceMeta, ActiveEngineOutput, AntiFightDecision, AntiFightTracker, DesiredOutput,
-    ReconcileAction, ReconcileInput, RetryState, backoff_ms, build_backup_entries,
-    compute_device_views_and_counters, derive_device_kind, is_cable_render_device,
+    ActiveDeviceMeta, ActiveEngineOutput, AntiFightDecision, AntiFightTracker, CommsMicDecision,
+    DesiredOutput, ReconcileAction, ReconcileInput, RetryState, backoff_ms, build_backup_entries,
+    compute_device_views_and_counters, decide_comms_mic, derive_device_kind, is_cable_render_device,
     pick_default_on_cable_action_target, reconcile, select_restore_target,
 };
 use crate::types::{
@@ -73,6 +73,7 @@ pub enum ServiceCmd {
     SetDeviceOffset(String, f64),
     SetMasterVolume(f32),
     SetMasterMuted(bool),
+    SetGuardCommsMic(bool),
     TestDevice(String, mpsc::SyncSender<anyhow::Result<()>>),
     SetMetronome(bool, mpsc::SyncSender<anyhow::Result<()>>),
     DismissNotice(u64),
@@ -161,6 +162,11 @@ struct ServiceRuntime {
     next_notice_id: u64,
     current_state: RouterState,
 
+    /// Last non-Bluetooth default communications microphone (the one to switch back to).
+    comms_mic_last_good: Option<String>,
+    /// When a device last arrived or changed state (Windows picks a new mic right after).
+    last_device_change: Option<Instant>,
+
     next_master_poll: Instant,
     next_reconcile: Instant,
     next_telemetry_log: Instant,
@@ -191,6 +197,7 @@ pub fn spawn_service(
         devices: Vec::new(),
         available: Vec::new(),
         notices: Vec::new(),
+        guard_comms_mic: true,
     };
     let shared_state = Arc::new(Mutex::new(initial_placeholder));
     let shared_clone = Arc::clone(&shared_state);
@@ -333,6 +340,7 @@ impl ServiceRuntime {
             devices: Vec::new(),
             available: Vec::new(),
             notices: Vec::new(),
+            guard_comms_mic: true,
         };
 
         let mut rt = Self {
@@ -373,6 +381,8 @@ impl ServiceRuntime {
             notices: Vec::new(),
             next_notice_id: 1,
             current_state: placeholder,
+            comms_mic_last_good: None,
+            last_device_change: None,
             next_master_poll: now + MASTER_POLL_INTERVAL,
             next_reconcile: now + RECONCILE_INTERVAL,
             next_telemetry_log: now + TELEMETRY_LOG_INTERVAL,
@@ -393,6 +403,7 @@ impl ServiceRuntime {
         rt.refresh_devices();
         rt.poll_master_volume();
         rt.poll_device_volumes();
+        rt.init_comms_mic_tracking();
 
         if rt.opts.manage_default_device {
             rt.recover_from_crash_if_needed();
@@ -581,6 +592,14 @@ impl ServiceRuntime {
             ServiceCmd::SetMasterMuted(muted) => {
                 self.set_master_muted(muted);
             }
+            ServiceCmd::SetGuardCommsMic(on) => {
+                if self.config.guard_comms_mic != on {
+                    self.config.guard_comms_mic = on;
+                    self.mark_config_dirty();
+                    self.logger
+                        .info(&format!("Communications microphone guard set to {on}"));
+                }
+            }
             ServiceCmd::TestDevice(device_id, reply) => {
                 let res = self.test_device(&device_id);
                 let _ = reply.send(res);
@@ -611,6 +630,7 @@ impl ServiceRuntime {
     fn handle_win_notification(&mut self, win: WinNotification) {
         match win {
             WinNotification::DevicesChanged => {
+                self.last_device_change = Some(Instant::now());
                 self.refresh_devices();
                 self.poll_master_volume();
                 self.poll_device_volumes();
@@ -637,6 +657,93 @@ impl ServiceRuntime {
                     });
                 } else if self.phase == Phase::Off && role == Role::Multimedia {
                     self.sync_default_on_cable_notice();
+                }
+            }
+            WinNotification::DefaultCaptureChanged { role, device_id } => {
+                if role == Role::Communications
+                    && let Some(id) = device_id
+                {
+                    self.handle_comms_mic_changed(&id);
+                }
+            }
+        }
+    }
+
+    fn capture_kind(&self, device_id: &str) -> DeviceKind {
+        let (enumerator, form_factor) = self.win_guard.query_kind_properties(device_id);
+        derive_device_kind(enumerator.as_deref(), form_factor)
+    }
+
+    /// Remembers the current communications microphone unless it is a Bluetooth one.
+    fn init_comms_mic_tracking(&mut self) {
+        match default_device_id(Dir::Capture, Role::Communications) {
+            Ok(Some(id)) if self.capture_kind(&id) != DeviceKind::Bluetooth => {
+                self.comms_mic_last_good = Some(id);
+            }
+            Ok(_) => {}
+            Err(err) => self.logger.warn(&format!(
+                "Failed reading the default communications microphone: {err:#}"
+            )),
+        }
+    }
+
+    /// Switches the communications microphone back when a Bluetooth device takes it on connect.
+    fn handle_comms_mic_changed(&mut self, new_id: &str) {
+        let captures = match list_devices(Dir::Capture, false) {
+            Ok(list) => list,
+            Err(err) => {
+                self.logger
+                    .warn(&format!("Failed to enumerate capture devices: {err:#}"));
+                return;
+            }
+        };
+        let name_of = |id: &str| {
+            captures
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| id.to_string())
+        };
+        let last_good = self.comms_mic_last_good.clone();
+        let last_good_active = last_good
+            .as_deref()
+            .is_some_and(|prev| captures.iter().any(|d| d.id == prev));
+        let since_ms = self
+            .last_device_change
+            .map(|t| t.elapsed().as_millis() as u64);
+        let decision = decide_comms_mic(
+            new_id,
+            self.capture_kind(new_id),
+            last_good.as_deref(),
+            last_good_active,
+            self.config.guard_comms_mic,
+            since_ms,
+        );
+        match decision {
+            CommsMicDecision::Ignore => {}
+            CommsMicDecision::Remember => {
+                self.comms_mic_last_good = Some(new_id.to_string());
+            }
+            CommsMicDecision::Restore(prev) => {
+                let taken_by = name_of(new_id);
+                let prev_name = name_of(&prev);
+                match set_default_endpoint(&prev, Role::Communications) {
+                    Ok(()) => {
+                        self.logger.info(&format!(
+                            "Communications microphone taken by {taken_by} ({new_id}); switched back to {prev_name} ({prev})"
+                        ));
+                        self.push_notice(
+                            NoticeKind::Info,
+                            format!(
+                                "Windows made {taken_by} the communications microphone when it connected. Switched back to {prev_name}."
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                    Err(err) => self.logger.warn(&format!(
+                        "Failed switching the communications microphone back to {prev_name}: {err:#}"
+                    )),
                 }
             }
         }
@@ -2204,6 +2311,7 @@ impl ServiceRuntime {
             devices,
             available: self.build_available_list(),
             notices: self.notices.clone(),
+            guard_comms_mic: self.config.guard_comms_mic,
         }
     }
 

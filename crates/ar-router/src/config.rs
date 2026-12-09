@@ -20,6 +20,13 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct RouterConfig {
     pub version: u32,
     pub devices: Vec<SavedDevice>,
+    /// Switch the communications microphone back when a Bluetooth device takes it on connect.
+    #[serde(default = "default_true")]
+    pub guard_comms_mic: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for RouterConfig {
@@ -27,6 +34,7 @@ impl Default for RouterConfig {
         Self {
             version: CONFIG_VERSION,
             devices: Vec::new(),
+            guard_comms_mic: true,
         }
     }
 }
@@ -190,6 +198,7 @@ fn parse_and_sanitize_config(raw: &str) -> anyhow::Result<RouterConfig> {
     Ok(RouterConfig {
         version: CONFIG_VERSION,
         devices,
+        guard_comms_mic: parsed.guard_comms_mic,
     })
 }
 
@@ -343,16 +352,28 @@ mod tests {
                     muted: true,
                 },
             ],
+            guard_comms_mic: false,
         };
 
         save_config(&dir, &cfg).unwrap();
         let raw = fs::read_to_string(config_path(&dir)).unwrap();
         assert!(raw.contains("\"volumePct\""));
         assert!(raw.contains("\"offsetMs\""));
+        assert!(raw.contains("\"guardCommsMic\": false"));
 
         let loaded = load_config(&dir, 1_700_000_789).unwrap();
         assert_eq!(loaded.damaged_backup_name, None);
         assert_eq!(loaded.config, cfg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_without_guard_comms_mic_defaults_to_on() {
+        let dir = temp_dir("guard-default");
+        fs::write(config_path(&dir), br#"{"version":1,"devices":[]}"#).unwrap();
+        let res = load_config(&dir, 1_700_000_999).unwrap();
+        assert_eq!(res.damaged_backup_name, None);
+        assert!(res.config.guard_comms_mic);
         let _ = fs::remove_dir_all(&dir);
     }
 

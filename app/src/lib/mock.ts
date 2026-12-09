@@ -216,6 +216,10 @@ function manyDevices(): DeviceView[] {
 }
 
 function buildScenario(name: ScenarioName): RouterState {
+  return { ...buildScenarioBase(name), guardCommsMic: true };
+}
+
+function buildScenarioBase(name: ScenarioName): Omit<RouterState, 'guardCommsMic'> {
   const now = Date.now();
   switch (name) {
     case 'off':
@@ -542,6 +546,11 @@ export function createMockApi() {
       const clamped = Math.max(0, Math.min(100, pct));
       state.master.volumePct = clamped;
       state.master.db = clamped === 0 ? -65.25 : Number((-36 + (clamped / 100) * 36).toFixed(1));
+      emit();
+    },
+
+    async setGuardCommsMic(on: boolean): Promise<void> {
+      state.guardCommsMic = on;
       emit();
     },
 

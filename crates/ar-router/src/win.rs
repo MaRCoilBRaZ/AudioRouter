@@ -9,7 +9,7 @@ use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
     DEVICE_STATE, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
     IMMNotificationClient_Impl, MMDeviceEnumerator, PKEY_AudioEndpoint_FormFactor,
-    eCommunications, eConsole, eMultimedia, eRender,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PropVariantClear, PropVariantToStringAlloc, PropVariantToUInt32,
@@ -36,6 +36,10 @@ const PKEY_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
 pub enum WinNotification {
     DevicesChanged,
     DefaultRenderChanged {
+        role: Role,
+        device_id: Option<String>,
+    },
+    DefaultCaptureChanged {
         role: Role,
         device_id: Option<String>,
     },
@@ -75,7 +79,7 @@ impl IMMNotificationClient_Impl for NotificationSink_Impl {
         role: ERole,
         pwstrdefaultdeviceid: &PCWSTR,
     ) -> windows_core::Result<()> {
-        if flow != eRender {
+        if flow != eRender && flow != eCapture {
             return Ok(());
         }
         let mapped_role = if role == eConsole {
@@ -99,9 +103,16 @@ impl IMMNotificationClient_Impl for NotificationSink_Impl {
             }
         };
 
-        (self.on_event)(WinNotification::DefaultRenderChanged {
-            role: mapped_role,
-            device_id,
+        (self.on_event)(if flow == eRender {
+            WinNotification::DefaultRenderChanged {
+                role: mapped_role,
+                device_id,
+            }
+        } else {
+            WinNotification::DefaultCaptureChanged {
+                role: mapped_role,
+                device_id,
+            }
         });
         Ok(())
     }

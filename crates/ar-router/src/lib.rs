@@ -188,6 +188,14 @@ impl Router {
             .send(ServiceEvent::Cmd(ServiceCmd::SetMasterMuted(muted)));
     }
 
+    /// Queues the "keep my communications microphone" setting and returns immediately.
+    pub fn set_guard_comms_mic(&self, on: bool) {
+        let _ = self
+            .inner
+            .tx
+            .send(ServiceEvent::Cmd(ServiceCmd::SetGuardCommsMic(on)));
+    }
+
     /// Plays a 2-second `-24 dBFS` beep on `device_id` (via engine when Playing, else standalone).
     pub fn test_device(&self, device_id: &str) -> anyhow::Result<()> {
         let id = device_id.to_string();
@@ -281,6 +289,7 @@ mod tests {
                     device_id: "dev-3".to_string(),
                 }),
             }],
+            guard_comms_mic: true,
         };
 
         let json = serde_json::to_string(&sample).unwrap();
@@ -296,5 +305,6 @@ mod tests {
         assert!(json.contains("\"deviceId\":\"dev-1\""), "json={json}");
         assert!(json.contains("\"deviceId\":\"dev-3\""), "json={json}");
         assert!(json.contains("\"kind\":\"display\""), "json={json}");
+        assert!(json.contains("\"guardCommsMic\":true"), "json={json}");
     }
 }

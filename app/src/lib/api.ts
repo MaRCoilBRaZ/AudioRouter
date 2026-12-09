@@ -16,6 +16,7 @@ export interface RouterApi {
   setDeviceOffset(deviceId: string, offsetMs: number): Promise<void>;
   setMasterVolume(pct: number): Promise<void>;
   setMasterMuted(muted: boolean): Promise<void>;
+  setGuardCommsMic(on: boolean): Promise<void>;
   testDevice(deviceId: string): Promise<void>;
   setMetronome(on: boolean): Promise<void>;
   dismissNotice(noticeId: number): Promise<void>;
@@ -47,6 +48,7 @@ function createTauriApi(): RouterApi {
       invoke<void>('set_device_offset', { deviceId, offsetMs }),
     setMasterVolume: (pct) => invoke<void>('set_master_volume', { pct }),
     setMasterMuted: (muted) => invoke<void>('set_master_muted', { muted }),
+    setGuardCommsMic: (on) => invoke<void>('set_guard_comms_mic', { on }),
     testDevice: (deviceId) => invoke<void>('test_device', { deviceId }),
     setMetronome: (on) => invoke<void>('set_metronome', { on }),
     dismissNotice: (noticeId) => invoke<void>('dismiss_notice', { noticeId }),

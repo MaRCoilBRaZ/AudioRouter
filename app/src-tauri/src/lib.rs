@@ -198,6 +198,13 @@ async fn set_master_muted(muted: bool, state: State<'_, AppState>) -> Result<(),
 }
 
 #[tauri::command]
+async fn set_guard_comms_mic(on: bool, state: State<'_, AppState>) -> Result<(), String> {
+    let router = router_handle(&state)?;
+    router.set_guard_comms_mic(on);
+    Ok(())
+}
+
+#[tauri::command]
 async fn test_device(device_id: String, state: State<'_, AppState>) -> Result<(), String> {
     let router = router_handle(&state)?;
     run_blocking_router(router, move |r| r.test_device(&device_id)).await
@@ -357,6 +364,7 @@ pub fn run() {
             set_device_offset,
             set_master_volume,
             set_master_muted,
+            set_guard_comms_mic,
             test_device,
             set_metronome,
             dismiss_notice,
@@ -397,6 +405,7 @@ mod tests {
             devices: vec![],
             available: vec![],
             notices: vec![],
+            guard_comms_mic: true,
         }
     }
 

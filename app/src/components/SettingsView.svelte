@@ -4,12 +4,15 @@
 
   interface Props {
     cable: CableStatus;
+    guardCommsMic: boolean;
+    onGuardCommsMic: (on: boolean) => void;
     info: AppInfo | null;
     onOpenConfigDir: () => void;
     onOpenUrl: (url: string) => void;
   }
 
-  let { cable, info, onOpenConfigDir, onOpenUrl }: Props = $props();
+  let { cable, guardCommsMic, onGuardCommsMic, info, onOpenConfigDir, onOpenUrl }: Props =
+    $props();
 </script>
 
 <section class="page" aria-labelledby="settings-title">
@@ -45,6 +48,30 @@
         Router sends that sound to your devices. When you turn it off, your
         previous output comes back.
       </p>
+    </section>
+
+    <section class="card" aria-labelledby="sec-mic">
+      <h2 id="sec-mic" class="silk">Microphone</h2>
+      <div class="row-between">
+        <p class="body-copy setting-copy" id="mic-guard-desc">
+          When Bluetooth headphones connect, Windows often makes their headset
+          microphone the communications microphone, which drops the headphones
+          to call quality in chat apps. Switch it back to your previous
+          microphone automatically.
+        </p>
+        <label class="sw-label">
+          <input
+            type="checkbox"
+            {...({ switch: '' } as Record<string, unknown>)}
+            role="switch"
+            aria-checked={guardCommsMic}
+            checked={guardCommsMic}
+            aria-label="Keep my communications microphone"
+            aria-describedby="mic-guard-desc"
+            onchange={(e) => onGuardCommsMic((e.currentTarget as HTMLInputElement).checked)}
+          />
+        </label>
+      </div>
     </section>
 
     <section class="card" aria-labelledby="sec-data">
@@ -146,6 +173,57 @@
     font-size: 14px;
     color: var(--silver);
     line-height: 1.5;
+  }
+
+  .setting-copy {
+    flex: 1;
+    min-width: 0;
+    max-width: 60ch;
+  }
+
+  .sw-label {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 40px;
+    min-height: 28px;
+    cursor: pointer;
+  }
+
+  .sw-label input[type='checkbox'] {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 40px;
+    height: 22px;
+    border-radius: 999px;
+    background: var(--sidebar);
+    border: 1px solid var(--rule);
+    position: relative;
+    margin: 0;
+    cursor: pointer;
+    transition: background-color var(--snap), border-color var(--snap);
+  }
+
+  .sw-label input[type='checkbox']::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    background: var(--silver);
+    transition: transform var(--snap), background-color var(--snap);
+  }
+
+  .sw-label input[type='checkbox']:checked {
+    background: var(--on);
+    border-color: var(--on);
+  }
+
+  .sw-label input[type='checkbox']:checked::after {
+    background: var(--sidebar);
+    transform: translateX(18px);
   }
 
   .path-box {

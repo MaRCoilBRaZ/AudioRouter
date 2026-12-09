@@ -436,9 +436,92 @@ pub fn pick_default_on_cable_action_target(
     })
 }
 
+/// How long after a device arrives a switch of the communications microphone counts as
+/// Windows' automatic choice (and not the user's own pick in Sound settings).
+pub const COMMS_MIC_GUARD_WINDOW_MS: u64 = 10_000;
+
+/// What to do when Windows changes the default communications microphone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommsMicDecision {
+    /// Nothing to do (our own switch back, or a Bluetooth mic we leave alone).
+    Ignore,
+    /// A non-Bluetooth microphone: remember it as the one to switch back to.
+    Remember,
+    /// A Bluetooth device took it right after connecting: switch back to this device ID.
+    Restore(String),
+}
+
+/// Decides how to react to a new default communications microphone.
+///
+/// `ms_since_device_change` is the time since the last device arrival or state change
+/// (`None` if there was none since the router started).
+pub fn decide_comms_mic(
+    new_id: &str,
+    new_kind: DeviceKind,
+    last_good: Option<&str>,
+    last_good_active: bool,
+    guard_enabled: bool,
+    ms_since_device_change: Option<u64>,
+) -> CommsMicDecision {
+    if last_good == Some(new_id) {
+        return CommsMicDecision::Ignore;
+    }
+    if new_kind != DeviceKind::Bluetooth {
+        return CommsMicDecision::Remember;
+    }
+    match last_good {
+        Some(prev)
+            if guard_enabled
+                && last_good_active
+                && ms_since_device_change.is_some_and(|ms| ms <= COMMS_MIC_GUARD_WINDOW_MS) =>
+        {
+            CommsMicDecision::Restore(prev.to_string())
+        }
+        _ => CommsMicDecision::Ignore,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comms_mic_bluetooth_taking_over_on_connect_is_restored() {
+        let d = decide_comms_mic("bt-mic", DeviceKind::Bluetooth, Some("nv"), true, true, Some(1_500));
+        assert_eq!(d, CommsMicDecision::Restore("nv".to_string()));
+    }
+
+    #[test]
+    fn comms_mic_our_own_switch_back_is_ignored() {
+        let d = decide_comms_mic("nv", DeviceKind::Virtual, Some("nv"), true, true, Some(100));
+        assert_eq!(d, CommsMicDecision::Ignore);
+    }
+
+    #[test]
+    fn comms_mic_user_pick_long_after_connect_is_left_alone() {
+        let d = decide_comms_mic("bt-mic", DeviceKind::Bluetooth, Some("nv"), true, true, Some(60_000));
+        assert_eq!(d, CommsMicDecision::Ignore);
+        let d = decide_comms_mic("bt-mic", DeviceKind::Bluetooth, Some("nv"), true, true, None);
+        assert_eq!(d, CommsMicDecision::Ignore);
+    }
+
+    #[test]
+    fn comms_mic_guard_off_or_previous_gone_does_nothing() {
+        let d = decide_comms_mic("bt-mic", DeviceKind::Bluetooth, Some("nv"), true, false, Some(500));
+        assert_eq!(d, CommsMicDecision::Ignore);
+        let d = decide_comms_mic("bt-mic", DeviceKind::Bluetooth, Some("nv"), false, true, Some(500));
+        assert_eq!(d, CommsMicDecision::Ignore);
+        let d = decide_comms_mic("bt-mic", DeviceKind::Bluetooth, None, true, true, Some(500));
+        assert_eq!(d, CommsMicDecision::Ignore);
+    }
+
+    #[test]
+    fn comms_mic_non_bluetooth_choice_is_remembered() {
+        let d = decide_comms_mic("cam", DeviceKind::Usb, Some("nv"), true, true, Some(500));
+        assert_eq!(d, CommsMicDecision::Remember);
+        let d = decide_comms_mic("nv", DeviceKind::Virtual, None, false, true, None);
+        assert_eq!(d, CommsMicDecision::Remember);
+    }
 
     fn desired(id: &str) -> DesiredOutput {
         DesiredOutput {
