@@ -1,6 +1,6 @@
 [package]
 name = "audio-router"
-version = "0.1.0"
+version = "0.2.0"
 description = "Multi-output Windows audio router desktop app"
 authors = ["MaRCoilBRaZ"]
 license = "GPL-3.0-only"
