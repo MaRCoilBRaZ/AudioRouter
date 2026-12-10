@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ar_router::{Phase, Router, RouterOptions, RouterState};
+use ar_router::{Phase, Router, RouterOptions, RouterState, SoundSettings};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -175,9 +175,10 @@ fn router_handle(state: &State<'_, AppState>) -> Result<Router, String> {
     state.router.clone()
 }
 
-async fn run_blocking_router<F>(router: Router, op: F) -> Result<(), String>
+async fn run_blocking_router<T, F>(router: Router, op: F) -> Result<T, String>
 where
-    F: FnOnce(&Router) -> anyhow::Result<()> + Send + 'static,
+    T: Send + 'static,
+    F: FnOnce(&Router) -> anyhow::Result<T> + Send + 'static,
 {
     tauri::async_runtime::spawn_blocking(move || op(&router))
         .await
@@ -252,6 +253,92 @@ async fn set_device_offset(
     let router = router_handle(&state)?;
     router.set_device_offset(&device_id, offset_ms);
     Ok(())
+}
+
+#[tauri::command]
+async fn set_device_sound(
+    device_id: String,
+    settings: SoundSettings,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let router = router_handle(&state)?;
+    router.set_device_sound(&device_id, settings);
+    Ok(())
+}
+
+#[tauri::command]
+async fn apply_sound_profile(
+    device_id: String,
+    profile_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let router = router_handle(&state)?;
+    run_blocking_router(router, move |r| r.apply_sound_profile(&device_id, &profile_id)).await
+}
+
+#[tauri::command]
+async fn revert_device_sound(
+    device_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let router = router_handle(&state)?;
+    run_blocking_router(router, move |r| r.revert_device_sound(&device_id)).await
+}
+
+#[tauri::command]
+async fn reset_device_sound(
+    device_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let router = router_handle(&state)?;
+    run_blocking_router(router, move |r| r.reset_device_sound(&device_id)).await
+}
+
+#[tauri::command]
+async fn save_device_sound_to_profile(
+    device_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let router = router_handle(&state)?;
+    run_blocking_router(router, move |r| r.save_device_sound_to_profile(&device_id)).await
+}
+
+#[tauri::command]
+async fn save_device_sound_as_profile(
+    device_id: String,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let router = router_handle(&state)?;
+    run_blocking_router(router, move |r| r.save_device_sound_as_profile(&device_id, &name)).await
+}
+
+#[tauri::command]
+async fn rename_sound_profile(
+    profile_id: String,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let router = router_handle(&state)?;
+    run_blocking_router(router, move |r| r.rename_sound_profile(&profile_id, &name)).await
+}
+
+#[tauri::command]
+async fn duplicate_sound_profile(
+    profile_id: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let router = router_handle(&state)?;
+    run_blocking_router(router, move |r| r.duplicate_sound_profile(&profile_id)).await
+}
+
+#[tauri::command]
+async fn delete_sound_profile(
+    profile_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let router = router_handle(&state)?;
+    run_blocking_router(router, move |r| r.delete_sound_profile(&profile_id)).await
 }
 
 #[tauri::command]
@@ -528,6 +615,15 @@ pub fn run() {
             set_device_volume,
             set_device_muted,
             set_device_offset,
+            set_device_sound,
+            apply_sound_profile,
+            revert_device_sound,
+            reset_device_sound,
+            save_device_sound_to_profile,
+            save_device_sound_as_profile,
+            rename_sound_profile,
+            duplicate_sound_profile,
+            delete_sound_profile,
             set_master_volume,
             set_master_muted,
             set_guard_comms_mic,
@@ -579,6 +675,7 @@ mod tests {
             notices: vec![],
             guard_comms_mic: true,
             hide_cable_when_off: true,
+            profiles: vec![],
         }
     }
 

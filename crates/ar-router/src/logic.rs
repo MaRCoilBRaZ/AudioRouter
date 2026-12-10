@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use ar_engine::devices::Role;
-use ar_engine::engine::{OutputId, OutputState, check_feedback_guard};
+use ar_engine::engine::{OutputId, OutputState, SoundSettings, check_feedback_guard};
 
-use crate::config::{BackupEntry, SavedDevice};
+use crate::config::{BackupEntry, SavedDevice, SoundProfile};
+use crate::profiles::device_sound_view_from_profiles;
 use crate::types::{AvailableDevice, DeviceKind, DeviceStatus, DeviceView, NoticeAction, Phase};
 
 /// Windows `EndpointFormFactor::DigitalAudioDisplayDevice` numeric value (`9`).
@@ -116,6 +117,7 @@ pub struct DesiredOutput {
     pub volume_pct: f32,
     pub muted: bool,
     pub offset_ms: f64,
+    pub sound: SoundSettings,
 }
 
 /// Snapshot view of an output currently registered in `Engine`.
@@ -363,6 +365,7 @@ pub struct ActiveDeviceMeta {
 pub fn compute_device_views_and_counters(
     phase: Phase,
     saved: &[SavedDevice],
+    profiles: &[SoundProfile],
     active: &HashMap<String, ActiveDeviceMeta>,
     cached_kinds: &HashMap<String, DeviceKind>,
     engine_outputs: &HashMap<String, &ActiveEngineOutput>,
@@ -423,6 +426,7 @@ pub fn compute_device_views_and_counters(
             sample_rate,
             testing,
             battery_pct: None,
+            sound: device_sound_view_from_profiles(profiles, &dev.sound),
         });
     }
 
@@ -540,6 +544,7 @@ mod tests {
             volume_pct: 100.0,
             muted: false,
             offset_ms: 0.0,
+            sound: SoundSettings::default(),
         }
     }
 
@@ -551,6 +556,7 @@ mod tests {
             volume_pct: 100.0,
             offset_ms: 0.0,
             muted: false,
+            sound: crate::config::DeviceSound::default(),
         }
     }
 
@@ -902,6 +908,7 @@ mod tests {
         let (views, streaming, included) = compute_device_views_and_counters(
             Phase::On,
             &saved,
+            &[],
             &active,
             &HashMap::new(),
             &engine_outputs,
@@ -1004,6 +1011,7 @@ mod tests {
         let (_, streaming_on, included_on) = compute_device_views_and_counters(
             Phase::On,
             &saved,
+            &[],
             &active,
             &HashMap::new(),
             &engine_outputs,
@@ -1018,6 +1026,7 @@ mod tests {
         let (_, streaming_off, included_off) = compute_device_views_and_counters(
             Phase::Off,
             &saved,
+            &[],
             &active,
             &HashMap::new(),
             &HashMap::new(),

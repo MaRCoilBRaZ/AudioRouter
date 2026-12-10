@@ -14,15 +14,16 @@ use ar_engine::devices::{
 use ar_engine::engine::drift::DriftConfig;
 use ar_engine::engine::{
     Engine, EngineConfig, EngineSnapshot, MAX_OUTPUTS, OutputId, OutputSpec, OutputState,
-    SourceConfig, TestToneTarget,
+    SoundSettings, SourceConfig, TestToneTarget,
 };
 use ar_engine::policy::{set_default_endpoint, set_endpoint_visibility};
 use ar_engine::tone::{ToneKind, play_on_device};
 use ar_engine::volume::EndpointVolume;
 
 use crate::config::{
-    CableVolumeHint, DefaultsBackup, RouterConfig, SavedDevice, backup_path, load_backup,
-    load_config, quarantine_corrupt_backup, remove_backup, save_backup_atomic, save_config,
+    CableVolumeHint, DefaultsBackup, DeviceSound, RouterConfig, SavedDevice, backup_path,
+    load_backup, load_config, quarantine_corrupt_backup, remove_backup, save_backup_atomic,
+    save_config,
 };
 use crate::logger::RouterLogger;
 use crate::logic::{
@@ -32,6 +33,7 @@ use crate::logic::{
     is_cable_capture_device, is_cable_render_device,
     pick_default_on_cable_action_target, reconcile, select_restore_target,
 };
+use crate::profiles;
 use crate::types::{
     AvailableDevice, CableStatus, DeviceKind, MasterView, Notice, NoticeAction, NoticeKind, Phase,
     RouterOptions, RouterState,
@@ -79,6 +81,15 @@ pub enum ServiceCmd {
     SetDeviceVolume(String, f32),
     SetDeviceMuted(String, bool),
     SetDeviceOffset(String, f64),
+    SetDeviceSound(String, SoundSettings),
+    ApplySoundProfile(String, String, mpsc::SyncSender<anyhow::Result<()>>),
+    RevertDeviceSound(String, mpsc::SyncSender<anyhow::Result<()>>),
+    ResetDeviceSound(String, mpsc::SyncSender<anyhow::Result<()>>),
+    SaveDeviceSoundToProfile(String, mpsc::SyncSender<anyhow::Result<()>>),
+    SaveDeviceSoundAsProfile(String, String, mpsc::SyncSender<anyhow::Result<String>>),
+    RenameSoundProfile(String, String, mpsc::SyncSender<anyhow::Result<()>>),
+    DuplicateSoundProfile(String, mpsc::SyncSender<anyhow::Result<String>>),
+    DeleteSoundProfile(String, mpsc::SyncSender<anyhow::Result<()>>),
     SetMasterVolume(f32),
     SetMasterMuted(bool),
     SetGuardCommsMic(bool),
@@ -220,6 +231,7 @@ pub fn spawn_service(
         notices: Vec::new(),
         guard_comms_mic: true,
         hide_cable_when_off: true,
+        profiles: Vec::new(),
     };
     let shared_state = Arc::new(Mutex::new(initial_placeholder));
     let shared_clone = Arc::clone(&shared_state);
@@ -364,6 +376,7 @@ impl ServiceRuntime {
             notices: Vec::new(),
             guard_comms_mic: true,
             hide_cable_when_off: true,
+            profiles: Vec::new(),
         };
 
         let mut rt = Self {
@@ -620,6 +633,41 @@ impl ServiceRuntime {
             }
             ServiceCmd::SetDeviceOffset(device_id, offset_ms) => {
                 self.set_device_offset(&device_id, offset_ms);
+            }
+            ServiceCmd::SetDeviceSound(device_id, settings) => {
+                self.set_device_sound(&device_id, settings);
+            }
+            ServiceCmd::ApplySoundProfile(device_id, profile_id, reply) => {
+                let res = self.apply_sound_profile(&device_id, &profile_id);
+                let _ = reply.send(res);
+            }
+            ServiceCmd::RevertDeviceSound(device_id, reply) => {
+                let res = self.revert_device_sound(&device_id);
+                let _ = reply.send(res);
+            }
+            ServiceCmd::ResetDeviceSound(device_id, reply) => {
+                let res = self.reset_device_sound(&device_id);
+                let _ = reply.send(res);
+            }
+            ServiceCmd::SaveDeviceSoundToProfile(device_id, reply) => {
+                let res = self.save_device_sound_to_profile(&device_id);
+                let _ = reply.send(res);
+            }
+            ServiceCmd::SaveDeviceSoundAsProfile(device_id, name, reply) => {
+                let res = self.save_device_sound_as_profile(&device_id, &name);
+                let _ = reply.send(res);
+            }
+            ServiceCmd::RenameSoundProfile(profile_id, name, reply) => {
+                let res = self.rename_sound_profile(&profile_id, &name);
+                let _ = reply.send(res);
+            }
+            ServiceCmd::DuplicateSoundProfile(profile_id, reply) => {
+                let res = self.duplicate_sound_profile(&profile_id);
+                let _ = reply.send(res);
+            }
+            ServiceCmd::DeleteSoundProfile(profile_id, reply) => {
+                let res = self.delete_sound_profile(&profile_id);
+                let _ = reply.send(res);
             }
             ServiceCmd::SetMasterVolume(pct) => {
                 self.set_master_volume(pct);
@@ -2006,6 +2054,7 @@ impl ServiceRuntime {
                 volume_pct: self.internal_volume_pct(&d.id),
                 muted: d.muted,
                 offset_ms: d.offset_ms,
+                sound: profiles::effective_settings(&self.config, &d.sound),
             })
             .collect();
 
@@ -2080,6 +2129,7 @@ impl ServiceRuntime {
                         offset_ms: d.offset_ms,
                         vol_pct: d.volume_pct,
                         muted: d.muted,
+                        sound: d.sound,
                     });
                     match res {
                         Ok(out_id) => {
@@ -2141,6 +2191,7 @@ impl ServiceRuntime {
             volume_pct: 100.0,
             offset_ms: 0.0,
             muted: false,
+            sound: DeviceSound::default(),
         });
         let added_name = dev.name.clone();
         self.mark_config_dirty();
@@ -2267,6 +2318,106 @@ impl ServiceRuntime {
         {
             eng.set_output_offset_ms(out_id, clamped);
         }
+    }
+
+    fn sync_all_engine_sounds(&self) {
+        let Some(eng) = &self.engine else {
+            return;
+        };
+        for dev in &self.config.devices {
+            if let Some(out_id) = self.find_engine_output_id(&dev.id) {
+                eng.set_output_sound(out_id, profiles::effective_settings(&self.config, &dev.sound));
+            }
+        }
+    }
+
+    fn set_device_sound(&mut self, device_id: &str, settings: SoundSettings) {
+        if let Err(err) = profiles::set_device_sound(&mut self.config, device_id, settings) {
+            self.logger
+                .warn(&format!("Ignoring set_device_sound for {device_id}: {err:#}"));
+            return;
+        }
+        self.mark_config_dirty();
+        self.sync_all_engine_sounds();
+    }
+
+    fn apply_sound_profile(&mut self, device_id: &str, profile_id: &str) -> anyhow::Result<()> {
+        profiles::apply_profile(&mut self.config, device_id, profile_id)?;
+        self.mark_config_dirty();
+        self.sync_all_engine_sounds();
+        self.logger.info(&format!(
+            "Sound profile {profile_id} applied to {device_id}"
+        ));
+        Ok(())
+    }
+
+    fn revert_device_sound(&mut self, device_id: &str) -> anyhow::Result<()> {
+        profiles::revert_device(&mut self.config, device_id)?;
+        self.mark_config_dirty();
+        self.sync_all_engine_sounds();
+        self.logger
+            .info(&format!("Sound settings reverted for {device_id}"));
+        Ok(())
+    }
+
+    fn reset_device_sound(&mut self, device_id: &str) -> anyhow::Result<()> {
+        profiles::reset_device(&mut self.config, device_id)?;
+        self.mark_config_dirty();
+        self.sync_all_engine_sounds();
+        self.logger
+            .info(&format!("Sound settings reset to Flat for {device_id}"));
+        Ok(())
+    }
+
+    fn save_device_sound_to_profile(&mut self, device_id: &str) -> anyhow::Result<()> {
+        profiles::save_device_to_profile(&mut self.config, device_id)?;
+        self.mark_config_dirty();
+        self.sync_all_engine_sounds();
+        self.logger
+            .info(&format!("Saved sound settings from {device_id} to profile"));
+        Ok(())
+    }
+
+    fn save_device_sound_as_profile(
+        &mut self,
+        device_id: &str,
+        name: &str,
+    ) -> anyhow::Result<String> {
+        let id = profiles::save_device_as_profile(&mut self.config, device_id, name)?;
+        self.mark_config_dirty();
+        self.sync_all_engine_sounds();
+        self.logger.info(&format!(
+            "Saved sound profile '{name}' ({id}) from {device_id}"
+        ));
+        Ok(id)
+    }
+
+    fn rename_sound_profile(&mut self, profile_id: &str, name: &str) -> anyhow::Result<()> {
+        profiles::rename_profile(&mut self.config, profile_id, name)?;
+        self.mark_config_dirty();
+        self.sync_all_engine_sounds();
+        self.logger
+            .info(&format!("Renamed sound profile {profile_id} to '{name}'"));
+        Ok(())
+    }
+
+    fn duplicate_sound_profile(&mut self, profile_id: &str) -> anyhow::Result<String> {
+        let new_id = profiles::duplicate_profile(&mut self.config, profile_id)?;
+        self.mark_config_dirty();
+        self.sync_all_engine_sounds();
+        self.logger.info(&format!(
+            "Duplicated sound profile {profile_id} as {new_id}"
+        ));
+        Ok(new_id)
+    }
+
+    fn delete_sound_profile(&mut self, profile_id: &str) -> anyhow::Result<()> {
+        profiles::delete_profile(&mut self.config, profile_id)?;
+        self.mark_config_dirty();
+        self.sync_all_engine_sounds();
+        self.logger
+            .info(&format!("Deleted sound profile {profile_id}"));
+        Ok(())
     }
 
     fn set_master_volume(&mut self, pct: f32) {
@@ -2536,6 +2687,7 @@ impl ServiceRuntime {
         let (mut devices, streaming, included) = compute_device_views_and_counters(
             self.phase,
             &self.config.devices,
+            &self.config.profiles,
             &active_map,
             &self.cached_kinds,
             &engine_outputs_map,
@@ -2567,6 +2719,7 @@ impl ServiceRuntime {
             notices: self.notices.clone(),
             guard_comms_mic: self.config.guard_comms_mic,
             hide_cable_when_off: self.config.hide_cable_when_off,
+            profiles: profiles::profile_views(&self.config),
         }
     }
 

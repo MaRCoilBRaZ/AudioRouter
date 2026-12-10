@@ -19,6 +19,7 @@ use crate::devices::MixFormat;
 use crate::engine::OutputState;
 use crate::engine::drift::{DriftConfig, DriftController};
 use crate::engine::dsp::{DelayLine, SmoothedGain, StereoFifo, map_stereo_to_device};
+use crate::engine::sound::{SoundProcessor, SoundSettings};
 use crate::engine::source::SourceShared;
 use crate::engine::watchdog::StallWatchdog;
 use crate::stream::{self, RenderStream};
@@ -49,6 +50,8 @@ pub struct OutputShared {
     pub removed: AtomicBool,
     pub exited: AtomicBool,
     error: Mutex<Option<String>>,
+    sound: Mutex<SoundSettings>,
+    sound_gen: AtomicU64,
 }
 
 impl OutputShared {
@@ -57,6 +60,7 @@ impl OutputShared {
         initial_vol_pct: f32,
         initial_muted: bool,
         initial_master_gain: f32,
+        initial_sound: SoundSettings,
     ) -> Self {
         Self {
             offset_ms_bits: AtomicU64::new(initial_offset_ms.to_bits()),
@@ -74,6 +78,8 @@ impl OutputShared {
             removed: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             error: Mutex::new(None),
+            sound: Mutex::new(initial_sound.sanitized()),
+            sound_gen: AtomicU64::new(0),
         }
     }
 
@@ -110,6 +116,19 @@ impl OutputShared {
 
     pub fn error(&self) -> Option<String> {
         self.error.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_sound(&self, s: SoundSettings) {
+        let clean = s.sanitized();
+        if let Ok(mut guard) = self.sound.lock() {
+            *guard = clean;
+            drop(guard);
+            self.sound_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn sound(&self) -> SoundSettings {
+        self.sound.lock().map(|g| *g).unwrap_or_default()
     }
 }
 
@@ -242,6 +261,9 @@ fn run_output_inner(
 
     let mut last_offset_ms = f64::from_bits(shared.offset_ms_bits.load(Ordering::Relaxed));
     let mut delay_line = DelayLine::new(fd, 1000.0, last_offset_ms);
+
+    let mut last_sound_gen = shared.sound_gen.load(Ordering::Acquire);
+    let mut sound_proc = SoundProcessor::new(fd, shared.sound());
 
     // Start volume gain at 0.0 for click-free fade-in to the requested level.
     let mut vol_smoother = SmoothedGain::new(fd, 0.010, 0.0);
@@ -381,6 +403,16 @@ fn run_output_inner(
             let master_gain = f32::from_bits(shared.master_gain_bits.load(Ordering::Relaxed));
             master_smoother.set_target(master_gain);
 
+            let sound_gen = shared.sound_gen.load(Ordering::Acquire);
+            if sound_gen != last_sound_gen
+                && let Ok(guard) = shared.sound.try_lock()
+            {
+                let settings = *guard;
+                drop(guard);
+                sound_proc.set_settings(settings);
+                last_sound_gen = sound_gen;
+            }
+
             // Run fixed-output resampler chunks until the device FIFO satisfies this WASAPI request.
             while device_fifo.len_frames() < avail {
                 if !no_drift_correction {
@@ -417,7 +449,8 @@ fn run_output_inner(
                     resampler.process_into_buffer(&in_adapter, &mut out_adapter, None)?;
                 let chunk_stereo = &mut out_scratch[..out_produced * 2];
 
-                // DSP chain order: resampler -> per-output volume -> master gain -> delay line.
+                // DSP chain order: resampler -> sound (EQ/preamp/balance/limiter) -> per-output volume -> master gain -> delay line.
+                sound_proc.process_in_place(chunk_stereo);
                 vol_smoother.apply_in_place(chunk_stereo);
                 master_smoother.apply_in_place(chunk_stereo);
                 delay_line.process_in_place(chunk_stereo);

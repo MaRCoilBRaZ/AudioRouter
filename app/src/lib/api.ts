@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { createMockApi } from './mock';
-import type { AppInfo, RouterState, UpdateView } from './types';
+import type { AppInfo, RouterState, SoundSettings, UpdateView } from './types';
 
 export interface RouterApi {
   readonly isMock: boolean;
@@ -14,6 +14,15 @@ export interface RouterApi {
   setDeviceVolume(deviceId: string, pct: number): Promise<void>;
   setDeviceMuted(deviceId: string, muted: boolean): Promise<void>;
   setDeviceOffset(deviceId: string, offsetMs: number): Promise<void>;
+  setDeviceSound(deviceId: string, settings: SoundSettings): Promise<void>;
+  applySoundProfile(deviceId: string, profileId: string): Promise<void>;
+  revertDeviceSound(deviceId: string): Promise<void>;
+  resetDeviceSound(deviceId: string): Promise<void>;
+  saveDeviceSoundToProfile(deviceId: string): Promise<void>;
+  saveDeviceSoundAsProfile(deviceId: string, name: string): Promise<string>;
+  renameSoundProfile(profileId: string, name: string): Promise<void>;
+  duplicateSoundProfile(profileId: string): Promise<string>;
+  deleteSoundProfile(profileId: string): Promise<void>;
   setMasterVolume(pct: number): Promise<void>;
   setMasterMuted(muted: boolean): Promise<void>;
   setGuardCommsMic(on: boolean): Promise<void>;
@@ -80,6 +89,24 @@ function createTauriApi(): RouterApi {
       invoke<void>('set_device_muted', { deviceId, muted }),
     setDeviceOffset: (deviceId, offsetMs) =>
       invoke<void>('set_device_offset', { deviceId, offsetMs }),
+    setDeviceSound: (deviceId, settings) =>
+      invoke<void>('set_device_sound', { deviceId, settings }),
+    applySoundProfile: (deviceId, profileId) =>
+      invoke<void>('apply_sound_profile', { deviceId, profileId }),
+    revertDeviceSound: (deviceId) =>
+      invoke<void>('revert_device_sound', { deviceId }),
+    resetDeviceSound: (deviceId) =>
+      invoke<void>('reset_device_sound', { deviceId }),
+    saveDeviceSoundToProfile: (deviceId) =>
+      invoke<void>('save_device_sound_to_profile', { deviceId }),
+    saveDeviceSoundAsProfile: (deviceId, name) =>
+      invoke<string>('save_device_sound_as_profile', { deviceId, name }),
+    renameSoundProfile: (profileId, name) =>
+      invoke<void>('rename_sound_profile', { profileId, name }),
+    duplicateSoundProfile: (profileId) =>
+      invoke<string>('duplicate_sound_profile', { profileId }),
+    deleteSoundProfile: (profileId) =>
+      invoke<void>('delete_sound_profile', { profileId }),
     setMasterVolume: (pct) => invoke<void>('set_master_volume', { pct }),
     setMasterMuted: (muted) => invoke<void>('set_master_muted', { muted }),
     setGuardCommsMic: (on) => invoke<void>('set_guard_comms_mic', { on }),

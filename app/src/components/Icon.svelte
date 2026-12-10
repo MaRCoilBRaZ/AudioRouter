@@ -1,6 +1,6 @@
 <script lang="ts">
   interface Props {
-    name: 'close' | 'minus' | 'plus' | 'trash';
+    name: 'close' | 'minus' | 'plus' | 'trash' | 'eq';
     size?: number;
   }
 
@@ -27,6 +27,13 @@
   {:else if name === 'plus'}
     <path d="M8 3.5v9" />
     <path d="M3.5 8h9" />
+  {:else if name === 'eq'}
+    <path d="M3.5 2.5v11" />
+    <path d="M2 5.5h3" />
+    <path d="M8 2.5v11" />
+    <path d="M6.5 10.5h3" />
+    <path d="M12.5 2.5v11" />
+    <path d="M11 6.5h3" />
   {:else}
     <path d="M2.5 4h11" />
     <path d="M6 4V2.5h4V4" />

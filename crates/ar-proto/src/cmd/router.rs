@@ -32,6 +32,9 @@ pub struct RouterArgs {
     /// Print full RouterState JSON on every state change
     #[arg(long)]
     json: bool,
+    /// Print per-output engine sound settings on every state change
+    #[arg(long)]
+    engine_sound: bool,
 }
 
 pub fn run(args: RouterArgs) -> anyhow::Result<()> {
@@ -60,7 +63,13 @@ pub fn run(args: RouterArgs) -> anyhow::Result<()> {
 
     let mut seen_notices: HashSet<u64> = HashSet::new();
     let init_state = router.state();
-    emit_state(&init_state, args.json, &mut seen_notices)?;
+    emit_state(
+        &init_state,
+        &router,
+        args.json,
+        args.engine_sound,
+        &mut seen_notices,
+    )?;
 
     let mut setup_err: Option<anyhow::Error> = None;
     for query in &args.add {
@@ -86,11 +95,23 @@ pub fn run(args: RouterArgs) -> anyhow::Result<()> {
         }
     }
 
-    drain_state_changes(&state_rx, args.json, &mut seen_notices)?;
+    drain_state_changes(
+        &state_rx,
+        &router,
+        args.json,
+        args.engine_sound,
+        &mut seen_notices,
+    )?;
 
     if let Some(err) = setup_err {
         let _ = router.shutdown();
-        let _ = drain_state_changes(&state_rx, args.json, &mut seen_notices);
+        let _ = drain_state_changes(
+            &state_rx,
+            &router,
+            args.json,
+            args.engine_sound,
+            &mut seen_notices,
+        );
         return Err(err);
     }
 
@@ -116,8 +137,14 @@ pub fn run(args: RouterArgs) -> anyhow::Result<()> {
 
         match state_rx.recv_timeout(wait) {
             Ok(st) => {
-                emit_state(&st, args.json, &mut seen_notices)?;
-                drain_state_changes(&state_rx, args.json, &mut seen_notices)?;
+                emit_state(&st, &router, args.json, args.engine_sound, &mut seen_notices)?;
+                drain_state_changes(
+                    &state_rx,
+                    &router,
+                    args.json,
+                    args.engine_sound,
+                    &mut seen_notices,
+                )?;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -137,24 +164,34 @@ pub fn run(args: RouterArgs) -> anyhow::Result<()> {
     }
 
     let shutdown_res = router.shutdown();
-    drain_state_changes(&state_rx, args.json, &mut seen_notices)?;
+    drain_state_changes(
+        &state_rx,
+        &router,
+        args.json,
+        args.engine_sound,
+        &mut seen_notices,
+    )?;
     shutdown_res
 }
 
 fn drain_state_changes(
     rx: &mpsc::Receiver<RouterState>,
+    router: &Router,
     json: bool,
+    engine_sound: bool,
     seen_notices: &mut HashSet<u64>,
 ) -> anyhow::Result<()> {
     while let Ok(st) = rx.try_recv() {
-        emit_state(&st, json, seen_notices)?;
+        emit_state(&st, router, json, engine_sound, seen_notices)?;
     }
     Ok(())
 }
 
 fn emit_state(
     st: &RouterState,
+    router: &Router,
     json: bool,
+    engine_sound: bool,
     seen_notices: &mut HashSet<u64>,
 ) -> anyhow::Result<()> {
     if json {
@@ -182,12 +219,45 @@ fn emit_state(
         st.phase, st.cable, st.streaming, st.included
     );
 
+    if engine_sound {
+        print_engine_sound(router);
+    }
+
     for n in &st.notices {
         if seen_notices.insert(n.id) {
             println!("  [notice {:?}] {}", n.kind, n.message);
         }
     }
     Ok(())
+}
+
+fn format_bands(bands: &[f32; 10]) -> String {
+    bands
+        .iter()
+        .map(|v| {
+            let s = format!("{v:.1}");
+            s.strip_suffix(".0").unwrap_or(&s).to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn print_engine_sound(router: &Router) {
+    let Some(snap) = router.engine_snapshot() else {
+        return;
+    };
+    for out in &snap.outputs {
+        let mode = if out.sound.preamp_auto { " auto" } else { "" };
+        println!(
+            "  [sound o{}] {} ({}) | eq=[{}] | preamp={:.1}dB{mode} | bal={:+.2}",
+            out.id.0 + 1,
+            out.name,
+            out.device_id,
+            format_bands(&out.sound.bands_db),
+            out.sound.effective_preamp_db(),
+            out.sound.balance,
+        );
+    }
 }
 
 fn print_status_line(elapsed_s: f64, st: &RouterState, ur_map: &HashMap<String, u64>) {

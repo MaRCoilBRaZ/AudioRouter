@@ -4,6 +4,7 @@ mod battery;
 mod config;
 mod logger;
 mod logic;
+pub mod profiles;
 mod service;
 mod types;
 mod win;
@@ -18,9 +19,11 @@ use ar_engine::engine::EngineSnapshot;
 
 use crate::service::{ServiceCmd, ServiceEvent, spawn_service};
 
+pub use ar_engine::engine::SoundSettings;
+pub use config::{DeviceSound, RouterConfig, SavedDevice, SoundProfile};
 pub use types::{
-    AvailableDevice, CableStatus, DeviceKind, DeviceStatus, DeviceView, MasterView, Notice,
-    NoticeAction, NoticeKind, Phase, RouterOptions, RouterState,
+    AvailableDevice, CableStatus, DeviceKind, DeviceSoundView, DeviceStatus, DeviceView,
+    MasterView, Notice, NoticeAction, NoticeKind, Phase, ProfileView, RouterOptions, RouterState,
 };
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -33,7 +36,10 @@ struct RouterInner {
 }
 
 impl RouterInner {
-    fn send_blocking(&self, build: impl FnOnce(mpsc::SyncSender<anyhow::Result<()>>) -> ServiceCmd) -> anyhow::Result<()> {
+    fn send_blocking<T>(
+        &self,
+        build: impl FnOnce(mpsc::SyncSender<anyhow::Result<T>>) -> ServiceCmd,
+    ) -> anyhow::Result<T> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(ServiceEvent::Cmd(build(reply_tx)))
@@ -172,6 +178,76 @@ impl Router {
         ));
     }
 
+    /// Queues a per-device sound settings update (EQ, preamp, balance) and returns immediately.
+    pub fn set_device_sound(&self, device_id: &str, settings: SoundSettings) {
+        let _ = self.inner.tx.send(ServiceEvent::Cmd(
+            ServiceCmd::SetDeviceSound(device_id.to_string(), settings),
+        ));
+    }
+
+    /// Links `device_id` to `profile_id`, discarding any custom override (blocks).
+    pub fn apply_sound_profile(&self, device_id: &str, profile_id: &str) -> anyhow::Result<()> {
+        let dev = device_id.to_string();
+        let prof = profile_id.to_string();
+        self.inner
+            .send_blocking(|tx| ServiceCmd::ApplySoundProfile(dev, prof, tx))
+    }
+
+    /// Reverts custom sound changes on `device_id` back to its linked profile (blocks).
+    pub fn revert_device_sound(&self, device_id: &str) -> anyhow::Result<()> {
+        let dev = device_id.to_string();
+        self.inner
+            .send_blocking(|tx| ServiceCmd::RevertDeviceSound(dev, tx))
+    }
+
+    /// Resets `device_id`'s sound settings to the built-in Flat preset (blocks).
+    pub fn reset_device_sound(&self, device_id: &str) -> anyhow::Result<()> {
+        let dev = device_id.to_string();
+        self.inner
+            .send_blocking(|tx| ServiceCmd::ResetDeviceSound(dev, tx))
+    }
+
+    /// Overwrites the linked user profile with `device_id`'s custom sound settings (blocks).
+    pub fn save_device_sound_to_profile(&self, device_id: &str) -> anyhow::Result<()> {
+        let dev = device_id.to_string();
+        self.inner
+            .send_blocking(|tx| ServiceCmd::SaveDeviceSoundToProfile(dev, tx))
+    }
+
+    /// Saves `device_id`'s effective sound settings as a new profile and returns its ID (blocks).
+    pub fn save_device_sound_as_profile(
+        &self,
+        device_id: &str,
+        name: &str,
+    ) -> anyhow::Result<String> {
+        let dev = device_id.to_string();
+        let name = name.to_string();
+        self.inner
+            .send_blocking(|tx| ServiceCmd::SaveDeviceSoundAsProfile(dev, name, tx))
+    }
+
+    /// Renames a user sound profile (blocks).
+    pub fn rename_sound_profile(&self, profile_id: &str, name: &str) -> anyhow::Result<()> {
+        let prof = profile_id.to_string();
+        let name = name.to_string();
+        self.inner
+            .send_blocking(|tx| ServiceCmd::RenameSoundProfile(prof, name, tx))
+    }
+
+    /// Duplicates a preset or user profile and returns the new profile ID (blocks).
+    pub fn duplicate_sound_profile(&self, profile_id: &str) -> anyhow::Result<String> {
+        let prof = profile_id.to_string();
+        self.inner
+            .send_blocking(|tx| ServiceCmd::DuplicateSoundProfile(prof, tx))
+    }
+
+    /// Deletes a user sound profile, converting linked devices to custom settings (blocks).
+    pub fn delete_sound_profile(&self, profile_id: &str) -> anyhow::Result<()> {
+        let prof = profile_id.to_string();
+        self.inner
+            .send_blocking(|tx| ServiceCmd::DeleteSoundProfile(prof, tx))
+    }
+
     /// Queues a master volume update on Windows CABLE Input (`0..=100`, clamped) and returns immediately.
     pub fn set_master_volume(&self, pct: f32) {
         let _ = self
@@ -298,6 +374,11 @@ mod tests {
                 sample_rate: Some(48_000),
                 testing: false,
                 battery_pct: Some(70),
+                sound: DeviceSoundView {
+                    profile_id: Some("preset:flat".to_string()),
+                    settings: SoundSettings::default(),
+                    modified: false,
+                },
             }],
             available: vec![AvailableDevice {
                 id: "dev-2".to_string(),
@@ -317,6 +398,13 @@ mod tests {
             }],
             guard_comms_mic: true,
             hide_cable_when_off: true,
+            profiles: vec![ProfileView {
+                id: "preset:flat".to_string(),
+                name: "Flat".to_string(),
+                builtin: true,
+                settings: SoundSettings::default(),
+                device_ids: vec!["dev-1".to_string()],
+            }],
         };
 
         let json = serde_json::to_string(&sample).unwrap();
@@ -333,5 +421,14 @@ mod tests {
         assert!(json.contains("\"deviceId\":\"dev-3\""), "json={json}");
         assert!(json.contains("\"kind\":\"display\""), "json={json}");
         assert!(json.contains("\"guardCommsMic\":true"), "json={json}");
+        assert!(json.contains("\"profileId\":\"preset:flat\""), "json={json}");
+        assert!(json.contains("\"bandsDb\":"), "json={json}");
+        assert!(json.contains("\"preampDb\":0.0"), "json={json}");
+        assert!(json.contains("\"preampAuto\":true"), "json={json}");
+        assert!(json.contains("\"balance\":0.0"), "json={json}");
+        assert!(json.contains("\"modified\":false"), "json={json}");
+        assert!(json.contains("\"profiles\":["), "json={json}");
+        assert!(json.contains("\"builtin\":true"), "json={json}");
+        assert!(json.contains("\"deviceIds\":[\"dev-1\"]"), "json={json}");
     }
 }

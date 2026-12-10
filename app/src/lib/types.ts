@@ -24,6 +24,27 @@ export type DeviceStatus =
   | 'disconnected'
   | 'error';
 
+export interface SoundSettings {
+  bandsDb: number[];
+  preampDb: number;
+  preampAuto: boolean;
+  balance: number;
+}
+
+export interface DeviceSoundView {
+  profileId: string | null;
+  settings: SoundSettings;
+  modified: boolean;
+}
+
+export interface ProfileView {
+  id: string;
+  name: string;
+  builtin: boolean;
+  settings: SoundSettings;
+  deviceIds: string[];
+}
+
 export interface DeviceView {
   id: string;
   name: string;
@@ -39,6 +60,7 @@ export interface DeviceView {
   testing: boolean;
   /** Battery level Windows reports for the physical device (Bluetooth), if any. */
   batteryPct: number | null;
+  sound: DeviceSoundView;
 }
 
 export interface AvailableDevice {
@@ -81,6 +103,7 @@ export interface RouterState {
   notices: Notice[];
   guardCommsMic: boolean;
   hideCableWhenOff: boolean;
+  profiles: ProfileView[];
 }
 
 export interface AppInfo {

@@ -12,7 +12,7 @@
   import { api } from './lib/api';
   import { EXTERNAL_URLS, formatError } from './lib/format';
   import { getMockInitialUiOptions } from './lib/mock';
-  import type { AppInfo, RouterState, UpdateView } from './lib/types';
+  import type { AppInfo, RouterState, SoundSettings, UpdateView } from './lib/types';
 
   const EMPTY_STATE: RouterState = {
     phase: 'off',
@@ -26,14 +26,22 @@
     notices: [],
     guardCommsMic: true,
     hideCableWhenOff: true,
+    profiles: [],
   };
 
   const mockUi = api.isMock
     ? getMockInitialUiOptions()
-    : { view: 'home' as PageId, dialogAdd: false, dialogUpdate: false };
+    : {
+        view: 'home' as PageId,
+        dialogAdd: false,
+        dialogUpdate: false,
+        soundDeviceIndex: null as number | null,
+      };
 
   let activePage = $state<PageId>(mockUi.view);
   let routerState = $state<RouterState>(EMPTY_STATE);
+  let soundOpenId = $state<string | null>(null);
+  let appliedInitialSound = false;
   let info = $state<AppInfo | null>(null);
   let startupError = $state<string | null>(null);
   let commandError = $state<string | null>(null);
@@ -101,7 +109,24 @@
 
   function applyState(next: RouterState) {
     routerState = next;
+    if (!appliedInitialSound && mockUi.soundDeviceIndex !== null) {
+      appliedInitialSound = true;
+      const target = next.devices[mockUi.soundDeviceIndex];
+      if (target) {
+        soundOpenId = target.id;
+      }
+    } else if (soundOpenId !== null && !next.devices.some((d) => d.id === soundOpenId)) {
+      soundOpenId = null;
+    }
     updateLiveSummary(next);
+  }
+
+  async function handleDeviceSoundChange(id: string, settings: SoundSettings) {
+    try {
+      await api.setDeviceSound(id, settings);
+    } catch (err) {
+      showCommandError(err);
+    }
   }
 
   async function runAction(op: () => Promise<void>) {
@@ -271,6 +296,20 @@
                 <DeviceRow
                   {device}
                   {index}
+                  profiles={routerState.profiles}
+                  phase={routerState.phase}
+                  soundOpen={soundOpenId === device.id}
+                  onToggleSound={() => {
+                    soundOpenId = soundOpenId === device.id ? null : device.id;
+                  }}
+                  onSoundChange={handleDeviceSoundChange}
+                  onApplyProfile={(id, profileId) =>
+                    api.applySoundProfile(id, profileId)}
+                  onRevertSound={(id) => api.revertDeviceSound(id)}
+                  onResetSound={(id) => api.resetDeviceSound(id)}
+                  onSaveToProfile={(id) => api.saveDeviceSoundToProfile(id)}
+                  onSaveAsProfile={(id, name) =>
+                    api.saveDeviceSoundAsProfile(id, name)}
                   onVolume={(id, pct) =>
                     runAction(() => api.setDeviceVolume(id, pct))}
                   onMuted={(id, muted) =>
@@ -319,7 +358,13 @@
         </footer>
       {:else if activePage === 'profiles'}
         <div class="page-scroll">
-          <SoundProfilesView />
+          <SoundProfilesView
+            profiles={routerState.profiles}
+            devices={routerState.devices}
+            onRenameProfile={(id, name) => api.renameSoundProfile(id, name)}
+            onDuplicateProfile={(id) => api.duplicateSoundProfile(id)}
+            onDeleteProfile={(id) => api.deleteSoundProfile(id)}
+          />
         </div>
       {:else}
         <div class="page-scroll">
@@ -476,7 +521,7 @@
   }
 
   .devices-board {
-    --device-cols: 44px minmax(0, 1fr) 236px 126px 98px 42px 28px;
+    --device-cols: 44px minmax(0, 1fr) 236px 126px 132px 42px 28px;
     flex: 1;
     min-height: 0;
     overflow-y: auto;
@@ -566,7 +611,7 @@
     }
 
     .devices-board {
-      --device-cols: 44px minmax(0, 1fr) 180px 114px 88px 40px 28px;
+      --device-cols: 44px minmax(0, 1fr) 180px 114px 120px 40px 28px;
     }
 
     .cols {

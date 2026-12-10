@@ -4,9 +4,12 @@ pub mod drift;
 pub mod dsp;
 mod output;
 mod registry;
+pub mod sound;
 mod source;
 mod tone_mix;
 mod watchdog;
+
+pub use sound::{EQ_BANDS, EQ_FREQS_HZ, EQ_GAIN_LIMIT_DB, PREAMP_LIMIT_DB, SoundSettings};
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -60,9 +63,11 @@ pub struct OutputSpec {
     pub offset_ms: f64,
     pub vol_pct: f32,
     pub muted: bool,
+    pub sound: SoundSettings,
 }
 
-/// Parses `--out "<Q>[,offset=<ms>][,vol=<pct>]"` specifications (`muted` defaults to `false`).
+/// Parses `--out "<Q>[,offset=<ms>][,vol=<pct>][,eq=<b0>:...:<b9>][,preamp=auto|<dB>][,balance=<-1..1>]"`
+/// specifications (`muted` defaults to `false`).
 pub fn parse_output_spec(raw: &str) -> anyhow::Result<OutputSpec> {
     let mut parts = raw.split(',');
     let query = parts
@@ -74,6 +79,9 @@ pub fn parse_output_spec(raw: &str) -> anyhow::Result<OutputSpec> {
 
     let mut offset_ms: Option<f64> = None;
     let mut vol_pct: Option<f32> = None;
+    let mut eq_bands: Option<[f32; EQ_BANDS]> = None;
+    let mut preamp: Option<(bool, f32)> = None;
+    let mut balance: Option<f32> = None;
 
     for token in parts {
         let token = token.trim();
@@ -112,10 +120,80 @@ pub fn parse_output_spec(raw: &str) -> anyhow::Result<OutputSpec> {
                 }
                 vol_pct = Some(parsed);
             }
+            "eq" => {
+                if eq_bands.is_some() {
+                    anyhow::bail!("duplicate eq parameter in output spec {raw:?}");
+                }
+                let raw_bands: Vec<&str> = val.split(':').collect();
+                if raw_bands.len() != EQ_BANDS {
+                    anyhow::bail!(
+                        "eq requires exactly {EQ_BANDS} colon-separated dB values, got {} in {raw:?}",
+                        raw_bands.len()
+                    );
+                }
+                let mut bands = [0.0_f32; EQ_BANDS];
+                for (idx, part) in raw_bands.iter().enumerate() {
+                    let parsed: f32 = part.trim().parse().with_context(|| {
+                        format!(
+                            "invalid eq band {} value {:?} in {raw:?}",
+                            idx + 1,
+                            part.trim()
+                        )
+                    })?;
+                    if !parsed.is_finite() {
+                        anyhow::bail!(
+                            "non-finite eq band {} value {parsed} in {raw:?}",
+                            idx + 1
+                        );
+                    }
+                    bands[idx] = parsed;
+                }
+                eq_bands = Some(bands);
+            }
+            "preamp" => {
+                if preamp.is_some() {
+                    anyhow::bail!("duplicate preamp parameter in output spec {raw:?}");
+                }
+                if val.eq_ignore_ascii_case("auto") {
+                    preamp = Some((true, 0.0));
+                } else {
+                    let parsed: f32 = val
+                        .parse()
+                        .with_context(|| format!("invalid preamp value {val:?} in {raw:?}"))?;
+                    if !parsed.is_finite() {
+                        anyhow::bail!("non-finite preamp value {parsed} in {raw:?}");
+                    }
+                    preamp = Some((false, parsed));
+                }
+            }
+            "balance" => {
+                if balance.is_some() {
+                    anyhow::bail!("duplicate balance parameter in output spec {raw:?}");
+                }
+                let parsed: f32 = val
+                    .parse()
+                    .with_context(|| format!("invalid balance value {val:?} in {raw:?}"))?;
+                if !parsed.is_finite() {
+                    anyhow::bail!("non-finite balance value {parsed} in {raw:?}");
+                }
+                balance = Some(parsed);
+            }
             other => {
                 anyhow::bail!("unknown parameter {other:?} in output spec {raw:?}");
             }
         }
+    }
+
+    let mut sound = SoundSettings::default();
+    if let Some(bands) = eq_bands {
+        sound.bands_db = bands;
+    }
+    if let Some((auto, db)) = preamp {
+        sound.preamp_auto = auto;
+        sound.preamp_db = db;
+    }
+    if let Some(bal) = balance {
+        sound.balance = bal;
     }
 
     Ok(OutputSpec {
@@ -123,6 +201,7 @@ pub fn parse_output_spec(raw: &str) -> anyhow::Result<OutputSpec> {
         offset_ms: offset_ms.unwrap_or(0.0),
         vol_pct: vol_pct.unwrap_or(100.0),
         muted: false,
+        sound: sound.sanitized(),
     })
 }
 
@@ -241,6 +320,7 @@ pub struct OutputSnapshot {
     pub offset_ms: f64,
     pub vol_pct: f32,
     pub muted: bool,
+    pub sound: SoundSettings,
     pub fill_ms: Option<f64>,
     pub filtered_fill_ms: Option<f64>,
     pub corr_ppm: f64,
@@ -569,6 +649,7 @@ impl Engine {
             initial_vol_pct,
             rout.spec.muted,
             master_gain,
+            rout.spec.sound,
         ));
         let out_stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel::<anyhow::Result<OutputOpenedInfo>>(1);
@@ -802,6 +883,18 @@ impl Engine {
         true
     }
 
+    /// Sets per-output sound settings (EQ, preamp, balance) for `id`, returning `false` if `id` is unknown.
+    pub fn set_output_sound(&self, id: OutputId, settings: SoundSettings) -> bool {
+        let Ok(guard) = self.control.lock() else {
+            return false;
+        };
+        let Some(entry) = guard.registry.get(id) else {
+            return false;
+        };
+        entry.shared.set_sound(settings);
+        true
+    }
+
     /// Adjusts delay offset in milliseconds by `delta_ms`, returning the new clamped offset.
     pub fn adjust_output_offset_ms(&self, id: OutputId, delta_ms: f64) -> Option<f64> {
         let guard = self.control.lock().ok()?;
@@ -966,6 +1059,7 @@ impl Engine {
                             offset_ms: f64::from_bits(s.offset_ms_bits.load(Ordering::Relaxed)),
                             vol_pct: f32::from_bits(s.vol_pct_bits.load(Ordering::Relaxed)),
                             muted: s.muted.load(Ordering::Relaxed),
+                            sound: s.sound(),
                             fill_ms: (!failed && fill_raw.is_finite()).then_some(fill_raw),
                             filtered_fill_ms: (!failed && filt_raw.is_finite())
                                 .then_some(filt_raw),
@@ -1168,6 +1262,64 @@ mod tests {
     }
 
     #[test]
+    fn parse_output_sound_defaults() {
+        let spec = parse_output_spec("Realtek").unwrap();
+        assert_eq!(spec.sound, SoundSettings::default());
+    }
+
+    #[test]
+    fn parse_output_eq_ten_bands() {
+        let spec =
+            parse_output_spec("Realtek,eq=3:2:1:0:-1:-2:0:4.5:6:-3").unwrap();
+        assert_eq!(
+            spec.sound.bands_db,
+            [3.0, 2.0, 1.0, 0.0, -1.0, -2.0, 0.0, 4.5, 6.0, -3.0]
+        );
+        assert!(spec.sound.preamp_auto);
+        assert_eq!(spec.sound.balance, 0.0);
+    }
+
+    #[test]
+    fn parse_output_preamp_auto_and_manual() {
+        let auto_spec = parse_output_spec("Realtek,preamp=auto").unwrap();
+        assert!(auto_spec.sound.preamp_auto);
+        assert_eq!(auto_spec.sound.preamp_db, 0.0);
+
+        let manual_spec = parse_output_spec("Realtek,preamp=-4.5").unwrap();
+        assert!(!manual_spec.sound.preamp_auto);
+        assert_eq!(manual_spec.sound.preamp_db, -4.5);
+    }
+
+    #[test]
+    fn parse_output_balance() {
+        let spec = parse_output_spec("Realtek,balance=-0.5").unwrap();
+        assert_eq!(spec.sound.balance, -0.5);
+
+        let clamped = parse_output_spec("Realtek,balance=2.5").unwrap();
+        assert_eq!(clamped.sound.balance, 1.0);
+    }
+
+    #[test]
+    fn parse_output_eq_rejects_nine_values() {
+        let err = parse_output_spec("Realtek,eq=0:1:2:3:4:5:6:7:8").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("10"), "unexpected error message: {msg}");
+    }
+
+    #[test]
+    fn parse_output_sound_rejects_invalid_and_duplicates() {
+        assert!(parse_output_spec("Realtek,eq=0:1:2:3:4:5:6:7:8:x").is_err());
+        assert!(parse_output_spec("Realtek,eq=0:1:2:3:4:5:6:7:8:nan").is_err());
+        assert!(parse_output_spec("Realtek,eq=0:0:0:0:0:0:0:0:0:0,eq=1:0:0:0:0:0:0:0:0:0").is_err());
+        assert!(parse_output_spec("Realtek,preamp=nope").is_err());
+        assert!(parse_output_spec("Realtek,preamp=nan").is_err());
+        assert!(parse_output_spec("Realtek,preamp=auto,preamp=-3").is_err());
+        assert!(parse_output_spec("Realtek,balance=left").is_err());
+        assert!(parse_output_spec("Realtek,balance=inf").is_err());
+        assert!(parse_output_spec("Realtek,balance=0.2,balance=0.4").is_err());
+    }
+
+    #[test]
     fn feedback_guard_refuses_vb_cable_loopback_accepts_realtek() {
         let src = "CABLE Output (VB-Audio Virtual Cable)";
         assert!(check_feedback_guard(src, "CABLE Input (VB-Audio Virtual Cable)").is_err());
@@ -1242,6 +1394,7 @@ mod tests {
         assert!(!engine.set_output_offset_ms(unknown, 10.0));
         assert!(!engine.set_output_volume_pct(unknown, 50.0));
         assert!(!engine.set_output_muted(unknown, true));
+        assert!(!engine.set_output_sound(unknown, SoundSettings::default()));
         assert_eq!(engine.adjust_output_offset_ms(unknown, 5.0), None);
         assert_eq!(engine.adjust_output_volume_pct(unknown, 5.0), None);
         assert_eq!(engine.toggle_output_mute(unknown), None);

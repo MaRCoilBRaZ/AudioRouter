@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
 use ar_engine::devices::Role;
+use ar_engine::engine::SoundSettings;
 use serde::{Deserialize, Serialize};
 
 pub const CONFIG_VERSION: u32 = 1;
@@ -30,6 +31,9 @@ pub struct RouterConfig {
     /// Last CABLE Input volume read before the endpoints were hidden (shown while hidden).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cable_volume_hint: Option<CableVolumeHint>,
+    /// User-defined sound profiles.
+    #[serde(default)]
+    pub profiles: Vec<SoundProfile>,
 }
 
 /// CABLE Input volume remembered while the endpoint is disabled and cannot be read.
@@ -52,8 +56,37 @@ impl Default for RouterConfig {
             guard_comms_mic: true,
             hide_cable_when_off: true,
             cable_volume_hint: None,
+            profiles: Vec::new(),
         }
     }
+}
+
+/// Per-device sound selection: an optional profile link plus optional custom overrides.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSound {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<SoundSettings>,
+}
+
+impl Default for DeviceSound {
+    fn default() -> Self {
+        Self {
+            profile_id: Some(crate::profiles::PRESET_FLAT.to_string()),
+            custom: None,
+        }
+    }
+}
+
+/// User-defined or built-in sound profile (10-band EQ, preamp, balance).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundProfile {
+    pub id: String,
+    pub name: String,
+    pub settings: SoundSettings,
 }
 
 /// Persisted settings for a single saved render output.
@@ -66,6 +99,8 @@ pub struct SavedDevice {
     pub volume_pct: f32,
     pub offset_ms: f64,
     pub muted: bool,
+    #[serde(default)]
+    pub sound: DeviceSound,
 }
 
 /// Persisted backup of Windows default render endpoints across roles.
@@ -209,10 +244,11 @@ fn parse_and_sanitize_config(raw: &str) -> anyhow::Result<RouterConfig> {
             volume_pct,
             offset_ms,
             muted: dev.muted,
+            sound: dev.sound,
         });
     }
 
-    Ok(RouterConfig {
+    let mut cfg = RouterConfig {
         version: CONFIG_VERSION,
         devices,
         guard_comms_mic: parsed.guard_comms_mic,
@@ -224,7 +260,10 @@ fn parse_and_sanitize_config(raw: &str) -> anyhow::Result<RouterConfig> {
                 volume_pct: h.volume_pct.clamp(0.0, 100.0),
                 muted: h.muted,
             }),
-    })
+        profiles: parsed.profiles,
+    };
+    crate::profiles::normalize(&mut cfg);
+    Ok(cfg)
 }
 
 fn quarantine_corrupt_file(
@@ -367,6 +406,7 @@ mod tests {
                     volume_pct: 82.5,
                     offset_ms: 45.0,
                     muted: false,
+                    sound: DeviceSound::default(),
                 },
                 SavedDevice {
                     id: "dev-2".to_string(),
@@ -375,6 +415,10 @@ mod tests {
                     volume_pct: 100.0,
                     offset_ms: 120.0,
                     muted: true,
+                    sound: DeviceSound {
+                        profile_id: Some("p1".to_string()),
+                        custom: None,
+                    },
                 },
             ],
             guard_comms_mic: false,
@@ -383,6 +427,16 @@ mod tests {
                 volume_pct: 64.0,
                 muted: true,
             }),
+            profiles: vec![SoundProfile {
+                id: "p1".to_string(),
+                name: "Warm".to_string(),
+                settings: SoundSettings {
+                    bands_db: [3.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    preamp_db: 0.0,
+                    preamp_auto: true,
+                    balance: 0.0,
+                },
+            }],
         };
 
         save_config(&dir, &cfg).unwrap();
@@ -396,6 +450,26 @@ mod tests {
         let loaded = load_config(&dir, 1_700_000_789).unwrap();
         assert_eq!(loaded.damaged_backup_name, None);
         assert_eq!(loaded.config, cfg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v010_config_without_sound_or_profiles_defaults_to_flat_preset() {
+        let dir = temp_dir("v010");
+        fs::write(
+            config_path(&dir),
+            br#"{"version":1,"devices":[{"id":"dev-1","name":"Speakers","included":true,"volumePct":80.0,"offsetMs":10.0,"muted":false}]}"#,
+        )
+        .unwrap();
+        let res = load_config(&dir, 1_700_000_555).unwrap();
+        assert_eq!(res.damaged_backup_name, None);
+        assert!(res.config.profiles.is_empty());
+        assert_eq!(res.config.devices.len(), 1);
+        assert_eq!(res.config.devices[0].sound, DeviceSound::default());
+        assert!(!crate::profiles::is_modified(
+            &res.config,
+            &res.config.devices[0].sound
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 

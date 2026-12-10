@@ -11,8 +11,8 @@ use ar_engine::com;
 use ar_engine::devices::{Dir, find_device};
 use ar_engine::engine::drift::DriftConfig;
 use ar_engine::engine::{
-    Engine, EngineConfig, EngineSnapshot, MAX_OUTPUTS, OutputInfo, OutputState, SourceConfig,
-    TestToneTarget, parse_output_spec,
+    Engine, EngineConfig, EngineSnapshot, MAX_OUTPUTS, OutputInfo, OutputState, SoundSettings,
+    SourceConfig, TestToneTarget, parse_output_spec,
 };
 use ar_engine::tone::ToneKind;
 use ar_engine::volume::EndpointVolume;
@@ -63,7 +63,7 @@ pub struct MultiArgs {
     /// Simulated source clock drift in ppm (tone source only)
     #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     tone_rate_ppm: f64,
-    /// Output specification "<Q>[,offset=<ms>][,vol=<pct>]" (repeatable, 1..10)
+    /// Output specification "<Q>[,offset=<ms>][,vol=<pct>][,eq=<b0>:...:<b9>][,preamp=auto|<dB>][,balance=<-1..1>]" (repeatable, 1..10)
     #[arg(long = "out", required = true, value_name = "SPEC")]
     out: Vec<String>,
     /// Target source ring buffer fill in milliseconds
@@ -84,6 +84,9 @@ pub struct MultiArgs {
     /// Inject a 3s -18 dBFS beep test tone onto all outputs after this many seconds
     #[arg(long, value_name = "SECONDS")]
     test_tone_after: Option<f64>,
+    /// Alternate each output's sound settings between its --out spec and flat every SECONDS
+    #[arg(long, value_name = "SECONDS")]
+    eq_toggle: Option<f64>,
     /// Run duration in seconds (0 = until q or Ctrl+C)
     #[arg(long, default_value_t = 0)]
     seconds: u64,
@@ -187,6 +190,11 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
     {
         anyhow::bail!("--test-tone-after must be finite and >= 0, got {after_s}");
     }
+    if let Some(interval_s) = args.eq_toggle
+        && (!interval_s.is_finite() || interval_s <= 0.0)
+    {
+        anyhow::bail!("--eq-toggle must be finite and > 0, got {interval_s}");
+    }
     if args.log_interval_ms == 0 {
         anyhow::bail!("--log-interval-ms must be >= 1");
     }
@@ -195,6 +203,7 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
     for raw in &args.out {
         outputs.push(parse_output_spec(raw)?);
     }
+    let spec_sounds: Vec<SoundSettings> = outputs.iter().map(|o| o.sound).collect();
 
     let source_cfg = match args.source {
         CliSourceKind::Cable => SourceConfig::Cable {
@@ -269,7 +278,7 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
     };
 
     if !args.interactive {
-        print_startup_banner(&engine, &initial_infos, follow.as_ref(), &args);
+        print_startup_banner(&engine, &initial_infos, &spec_sounds, follow.as_ref(), &args);
     }
 
     let raw_guard = if args.interactive {
@@ -292,6 +301,8 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
     let mut last_sample_s = -0.1;
     let mut follow_warned = false;
     let mut test_tone_triggered = false;
+    let mut next_eq_toggle_s = args.eq_toggle.unwrap_or(0.0);
+    let mut eq_is_flat = false;
 
     while !stop.load(Ordering::Acquire) {
         let mut force_ui_redraw = false;
@@ -398,6 +409,31 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
             }
         }
 
+        if let Some(interval_s) = args.eq_toggle
+            && snap.elapsed_s >= next_eq_toggle_s
+        {
+            eq_is_flat = !eq_is_flat;
+            for (info, &spec_sound) in initial_infos.iter().zip(spec_sounds.iter()) {
+                let next_sound = if eq_is_flat {
+                    SoundSettings::default()
+                } else {
+                    spec_sound
+                };
+                engine.set_output_sound(info.id, next_sound);
+            }
+            let target_label = if eq_is_flat { "flat" } else { "spec" };
+            let notice = format!("eq-toggle t={:.2}s -> {target_label}", snap.elapsed_s);
+            if args.interactive {
+                failure_notices.push(notice);
+                force_ui_redraw = true;
+            } else {
+                println!("  {notice}");
+            }
+            while next_eq_toggle_s <= snap.elapsed_s {
+                next_eq_toggle_s += interval_s;
+            }
+        }
+
         for (i, out) in snap.outputs.iter().enumerate() {
             if out.failed && !reported_failed[i] {
                 reported_failed[i] = true;
@@ -498,9 +534,37 @@ pub fn run(args: MultiArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn format_sound_compact(s: &SoundSettings) -> String {
+    if s.is_neutral() && s.preamp_auto {
+        return "flat".to_string();
+    }
+    let mut parts = Vec::new();
+    if s.bands_db.iter().any(|v| *v != 0.0) {
+        let eq: Vec<String> = s
+            .bands_db
+            .iter()
+            .map(|v| {
+                let formatted = format!("{v:.1}");
+                formatted.trim_end_matches(".0").to_string()
+            })
+            .collect();
+        parts.push(format!("eq={}", eq.join(":")));
+    }
+    if !s.preamp_auto {
+        parts.push(format!("preamp={:.1}dB", s.preamp_db));
+    } else if s.effective_preamp_db() != 0.0 {
+        parts.push(format!("preamp=auto({:.1}dB)", s.effective_preamp_db()));
+    }
+    if s.balance != 0.0 {
+        parts.push(format!("bal={:+.2}", s.balance));
+    }
+    parts.join(" ")
+}
+
 fn print_startup_banner(
     engine: &Engine,
     output_infos: &[OutputInfo],
+    spec_sounds: &[SoundSettings],
     follow: Option<&FollowVolume>,
     args: &MultiArgs,
 ) {
@@ -509,16 +573,18 @@ fn print_startup_banner(
         "Source : {} | {} Hz {}ch",
         src.description, src.sample_rate, src.channels
     );
-    for out in output_infos {
+    for (idx, out) in output_infos.iter().enumerate() {
         let buf_ms = (out.buffer_frames as f64 / out.format.sample_rate as f64) * 1000.0;
+        let sound_str = format_sound_compact(&spec_sounds[idx]);
         println!(
-            "Out o{}: {} | {} | buf {}f ({buf_ms:.1} ms) | offset {:.1} ms | vol {:.0}%",
+            "Out o{}: {} | {} | buf {}f ({buf_ms:.1} ms) | offset {:.1} ms | vol {:.0}% | sound {}",
             out.id.0 + 1,
             out.name,
             format_mix(Some(out.format)),
             out.buffer_frames,
             out.initial_offset_ms,
-            out.initial_vol_pct
+            out.initial_vol_pct,
+            sound_str,
         );
     }
     if let Some(fv) = follow {
@@ -534,6 +600,9 @@ fn print_startup_banner(
     }
     if let Some(after_s) = args.test_tone_after {
         println!("Tone   : injecting All/Beep -18.0 dBFS for 3s at t={after_s:.1}s");
+    }
+    if let Some(interval_s) = args.eq_toggle {
+        println!("Sound  : --eq-toggle every {interval_s:.2}s (spec <-> flat)");
     }
     if let Some(path) = &args.log {
         println!("CSV log: {}", path.display());

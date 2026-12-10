@@ -1,7 +1,23 @@
+import {
+  applySoundProfileInState,
+  createBuiltinProfiles,
+  createDefaultDeviceSound,
+  deleteSoundProfileInState,
+  duplicateSoundProfileInState,
+  renameSoundProfileInState,
+  resetDeviceSoundInState,
+  revertDeviceSoundInState,
+  saveDeviceSoundAsProfileInState,
+  saveDeviceSoundToProfileInState,
+  setDeviceSoundInState,
+  syncProfileDeviceLinks,
+} from './soundProfiles';
 import type {
   AvailableDevice,
   DeviceView,
+  ProfileView,
   RouterState,
+  SoundSettings,
   UpdateStatus,
   UpdateView,
 } from './types';
@@ -79,18 +95,25 @@ export function getMockInitialUiOptions(): {
   view: MockViewParam;
   dialogAdd: boolean;
   dialogUpdate: boolean;
+  soundDeviceIndex: number | null;
 } {
   if (typeof window === 'undefined') {
-    return { view: 'home', dialogAdd: false, dialogUpdate: false };
+    return { view: 'home', dialogAdd: false, dialogUpdate: false, soundDeviceIndex: null };
   }
   const params = new URLSearchParams(window.location.search);
   const rawView = params.get('view');
   const view: MockViewParam =
     rawView === 'settings' || rawView === 'profiles' ? rawView : 'home';
+  const rawSound = params.get('sound');
+  let soundDeviceIndex: number | null = null;
+  if (rawSound !== null && /^\d+$/.test(rawSound)) {
+    soundDeviceIndex = Number(rawSound);
+  }
   return {
     view,
     dialogAdd: params.get('dialog') === 'add',
     dialogUpdate: params.get('dialog') === 'update',
+    soundDeviceIndex,
   };
 }
 
@@ -123,6 +146,7 @@ function baseDevices(playing: boolean): DeviceView[] {
       sampleRate: 192000,
       testing: false,
       batteryPct: null,
+      sound: createDefaultDeviceSound(),
     },
     {
       id: 'dev-bt',
@@ -138,6 +162,7 @@ function baseDevices(playing: boolean): DeviceView[] {
       sampleRate: 48000,
       testing: false,
       batteryPct: 72,
+      sound: createDefaultDeviceSound(),
     },
     {
       id: 'dev-dualsense',
@@ -153,6 +178,7 @@ function baseDevices(playing: boolean): DeviceView[] {
       sampleRate: null,
       testing: false,
       batteryPct: null,
+      sound: createDefaultDeviceSound(),
     },
   ];
 }
@@ -173,6 +199,7 @@ function manyDevices(): DeviceView[] {
       sampleRate: 192000,
       testing: false,
       batteryPct: null,
+      sound: createDefaultDeviceSound(),
     },
     {
       id: 'many-2',
@@ -185,9 +212,10 @@ function manyDevices(): DeviceView[] {
       offsetMs: 45,
       status: 'playing',
       error: null,
-      sampleRate: 48000,
+      sampleRate: 16000,
       testing: false,
       batteryPct: 14,
+      sound: createDefaultDeviceSound(),
     },
     {
       id: 'many-3',
@@ -203,6 +231,7 @@ function manyDevices(): DeviceView[] {
       sampleRate: 96000,
       testing: false,
       batteryPct: null,
+      sound: createDefaultDeviceSound(),
     },
     {
       id: 'many-4',
@@ -218,6 +247,7 @@ function manyDevices(): DeviceView[] {
       sampleRate: 48000,
       testing: false,
       batteryPct: null,
+      sound: createDefaultDeviceSound(),
     },
     {
       id: 'many-5',
@@ -233,6 +263,7 @@ function manyDevices(): DeviceView[] {
       sampleRate: 48000,
       testing: false,
       batteryPct: null,
+      sound: createDefaultDeviceSound(),
     },
     {
       id: 'many-6',
@@ -248,6 +279,7 @@ function manyDevices(): DeviceView[] {
       sampleRate: null,
       testing: false,
       batteryPct: null,
+      sound: createDefaultDeviceSound(),
     },
     {
       id: 'many-7',
@@ -263,6 +295,7 @@ function manyDevices(): DeviceView[] {
       sampleRate: 48000,
       testing: false,
       batteryPct: null,
+      sound: createDefaultDeviceSound(),
     },
     {
       id: 'many-8',
@@ -278,18 +311,67 @@ function manyDevices(): DeviceView[] {
       sampleRate: 44100,
       testing: false,
       batteryPct: 45,
+      sound: createDefaultDeviceSound(),
     },
   ];
 }
 
 function buildScenario(name: ScenarioName): RouterState {
-  return { ...buildScenarioBase(name), guardCommsMic: true, hideCableWhenOff: true };
+  const state: RouterState = {
+    ...buildScenarioBase(name),
+    guardCommsMic: true,
+    hideCableWhenOff: true,
+  };
+  syncProfileDeviceLinks(state);
+  return state;
+}
+
+function onScenarioUserProfiles(): ProfileView[] {
+  return [
+    {
+      id: 'p1',
+      name: 'Film',
+      builtin: false,
+      settings: {
+        bandsDb: [3, 2, 1, 0, 0, 0, 1, 2, 2, 1],
+        preampDb: 0,
+        preampAuto: true,
+        balance: 0,
+      },
+      deviceIds: [],
+    },
+    {
+      id: 'p2',
+      name: 'Night',
+      builtin: false,
+      settings: {
+        bandsDb: [0, 0, 0, 0, 0, 0, -1, -2, -3, -4],
+        preampDb: 0,
+        preampAuto: true,
+        balance: 0,
+      },
+      deviceIds: [],
+    },
+    {
+      id: 'p3',
+      name: 'Podcast',
+      builtin: false,
+      settings: {
+        bandsDb: [-4, -3, -1, 0, 1, 2, 2, 1, 0, -1],
+        preampDb: -2,
+        preampAuto: false,
+        balance: 0,
+      },
+      deviceIds: [],
+    },
+  ];
 }
 
 function buildScenarioBase(
   name: ScenarioName,
 ): Omit<RouterState, 'guardCommsMic' | 'hideCableWhenOff'> {
   const now = Date.now();
+  const presets = createBuiltinProfiles();
   switch (name) {
     case 'off':
       return {
@@ -302,6 +384,7 @@ function buildScenarioBase(
         devices: baseDevices(false),
         available: structuredClone(DEFAULT_AVAILABLE),
         notices: [],
+        profiles: presets,
       };
     case 'empty':
       return {
@@ -326,6 +409,7 @@ function buildScenarioBase(
           ...structuredClone(DEFAULT_AVAILABLE),
         ],
         notices: [],
+        profiles: presets,
       };
     case 'cable-missing':
       return {
@@ -347,6 +431,7 @@ function buildScenarioBase(
             action: null,
           },
         ],
+        profiles: presets,
       };
     case 'errors': {
       const devices = baseDevices(true);
@@ -386,6 +471,7 @@ function buildScenarioBase(
             },
           },
         ],
+        profiles: presets,
       };
     }
     case 'many': {
@@ -400,10 +486,27 @@ function buildScenarioBase(
         devices,
         available: structuredClone(DEFAULT_AVAILABLE),
         notices: [],
+        profiles: presets,
       };
     }
     case 'on':
-    default:
+    default: {
+      const profiles = [...presets, ...onScenarioUserProfiles()];
+      const devices = baseDevices(true);
+      const film = profiles.find((p) => p.id === 'p1')!;
+      const bassBoost = profiles.find((p) => p.id === 'preset:bass-boost')!;
+      const filmBands = [...film.settings.bandsDb];
+      filmBands[5] = 2; // 1K band modified to +2
+      devices[0].sound = {
+        profileId: film.id,
+        settings: { ...structuredClone(film.settings), bandsDb: filmBands },
+        modified: true,
+      };
+      devices[1].sound = {
+        profileId: bassBoost.id,
+        settings: structuredClone(bassBoost.settings),
+        modified: false,
+      };
       return {
         phase: 'on',
         cable: 'ready',
@@ -411,7 +514,7 @@ function buildScenarioBase(
         included: 3,
         master: { volumePct: 64, db: -6.5, muted: false, available: true },
         metronome: false,
-        devices: baseDevices(true),
+        devices,
         available: structuredClone(DEFAULT_AVAILABLE),
         notices: [
           {
@@ -424,7 +527,9 @@ function buildScenarioBase(
             action: null,
           },
         ],
+        profiles,
       };
+    }
   }
 }
 
@@ -459,6 +564,7 @@ export function createMockApi() {
       state.phase === 'on'
         ? state.devices.filter((d) => d.status === 'playing').length
         : 0;
+    syncProfileDeviceLinks(state);
   }
 
   function emit() {
@@ -563,6 +669,7 @@ export function createMockApi() {
         sampleRate: 48000,
         testing: false,
         batteryPct: null,
+        sound: createDefaultDeviceSound(),
       });
       emit();
     },
@@ -618,6 +725,53 @@ export function createMockApi() {
       const dev = state.devices.find((d) => d.id === deviceId);
       if (!dev) return;
       dev.offsetMs = Math.max(0, Math.min(1000, offsetMs));
+      emit();
+    },
+
+    async setDeviceSound(deviceId: string, settings: SoundSettings): Promise<void> {
+      setDeviceSoundInState(state, deviceId, settings);
+      emit();
+    },
+
+    async applySoundProfile(deviceId: string, profileId: string): Promise<void> {
+      applySoundProfileInState(state, deviceId, profileId);
+      emit();
+    },
+
+    async revertDeviceSound(deviceId: string): Promise<void> {
+      revertDeviceSoundInState(state, deviceId);
+      emit();
+    },
+
+    async resetDeviceSound(deviceId: string): Promise<void> {
+      resetDeviceSoundInState(state, deviceId);
+      emit();
+    },
+
+    async saveDeviceSoundToProfile(deviceId: string): Promise<void> {
+      saveDeviceSoundToProfileInState(state, deviceId);
+      emit();
+    },
+
+    async saveDeviceSoundAsProfile(deviceId: string, name: string): Promise<string> {
+      const id = saveDeviceSoundAsProfileInState(state, deviceId, name);
+      emit();
+      return id;
+    },
+
+    async renameSoundProfile(profileId: string, name: string): Promise<void> {
+      renameSoundProfileInState(state, profileId, name);
+      emit();
+    },
+
+    async duplicateSoundProfile(profileId: string): Promise<string> {
+      const id = duplicateSoundProfileInState(state, profileId);
+      emit();
+      return id;
+    },
+
+    async deleteSoundProfile(profileId: string): Promise<void> {
+      deleteSoundProfileInState(state, profileId);
       emit();
     },
 

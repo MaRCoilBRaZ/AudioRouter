@@ -1,15 +1,27 @@
 <script lang="ts">
   import { clamp, deviceKindLabel, formatSampleRate } from '../lib/format';
-  import type { DeviceView } from '../lib/types';
+  import { PRESET_FLAT_ID } from '../lib/sound';
+  import type { DeviceView, Phase, ProfileView, SoundSettings } from '../lib/types';
   import BatteryLevel from './BatteryLevel.svelte';
   import Icon from './Icon.svelte';
   import JackBadge from './JackBadge.svelte';
+  import SoundPanel from './SoundPanel.svelte';
   import SpeakerIcon from './SpeakerIcon.svelte';
   import VolumeControl from './VolumeControl.svelte';
 
   interface Props {
     device: DeviceView;
     index: number;
+    profiles: ProfileView[];
+    phase: Phase;
+    soundOpen: boolean;
+    onToggleSound: () => void;
+    onSoundChange: (id: string, settings: SoundSettings) => Promise<void> | void;
+    onApplyProfile: (id: string, profileId: string) => Promise<void>;
+    onRevertSound: (id: string) => Promise<void>;
+    onResetSound: (id: string) => Promise<void>;
+    onSaveToProfile: (id: string) => Promise<void>;
+    onSaveAsProfile: (id: string, name: string) => Promise<string>;
     onVolume: (id: string, pct: number) => void;
     onMuted: (id: string, muted: boolean) => void;
     onOffset: (id: string, offsetMs: number) => void;
@@ -21,6 +33,16 @@
   let {
     device,
     index,
+    profiles,
+    phase,
+    soundOpen,
+    onToggleSound,
+    onSoundChange,
+    onApplyProfile,
+    onRevertSound,
+    onResetSound,
+    onSaveToProfile,
+    onSaveAsProfile,
     onVolume,
     onMuted,
     onOffset,
@@ -32,6 +54,7 @@
   let editingOffset = $state(false);
   let offsetText = $state('0');
   let confirmingRemove = $state(false);
+  let soundBtnEl: HTMLButtonElement | undefined = $state();
 
   $effect(() => {
     if (!editingOffset) {
@@ -45,6 +68,25 @@
   const isError = $derived(device.status === 'error');
   const kindLabel = $derived(deviceKindLabel(device.kind));
   const rateLabel = $derived(formatSampleRate(device.sampleRate));
+
+  const soundPanelId = $derived(`sound-panel-${device.id}`);
+  const showSoundMeta = $derived(
+    !(device.sound.profileId === PRESET_FLAT_ID && !device.sound.modified),
+  );
+  const soundMetaText = $derived.by(() => {
+    const profileName =
+      device.sound.profileId !== null
+        ? (profiles.find((p) => p.id === device.sound.profileId)?.name ?? 'Custom')
+        : 'Custom';
+    return device.sound.modified ? `${profileName} · modified` : profileName;
+  });
+
+  function closeSoundPanel() {
+    if (soundOpen) {
+      onToggleSound();
+      queueMicrotask(() => soundBtnEl?.focus());
+    }
+  }
 
   const statusInfo = $derived.by(() => {
     switch (device.status) {
@@ -132,6 +174,12 @@
     </div>
     {#if device.batteryPct !== null && !isDisconnected}
       <div class="dev-battery"><BatteryLevel pct={device.batteryPct} /></div>
+    {/if}
+    {#if showSoundMeta}
+      <div class="dev-sound">
+        <Icon name="eq" size={12} />
+        <span class="dev-sound-name">{soundMetaText}</span>
+      </div>
     {/if}
   </div>
 
@@ -223,6 +271,19 @@
         <SpeakerIcon muted={device.muted} />
       </button>
       <button
+        bind:this={soundBtnEl}
+        type="button"
+        class="sound-btn"
+        class:open={soundOpen}
+        aria-label="Sound settings for {device.name}"
+        aria-expanded={soundOpen}
+        aria-controls={soundPanelId}
+        title="Sound"
+        onclick={onToggleSound}
+      >
+        <Icon name="eq" size={14} />
+      </button>
+      <button
         type="button"
         class="test-btn"
         disabled={!device.connected || device.testing}
@@ -265,6 +326,22 @@
 
   {#if isError && device.error}
     <div class="row-error-msg">{device.error}</div>
+  {/if}
+
+  {#if soundOpen}
+    <SoundPanel
+      {device}
+      {profiles}
+      {phase}
+      panelId={soundPanelId}
+      onSoundChange={(settings) => onSoundChange(device.id, settings)}
+      onApplyProfile={(profileId) => onApplyProfile(device.id, profileId)}
+      onRevert={() => onRevertSound(device.id)}
+      onReset={() => onResetSound(device.id)}
+      onSaveToProfile={() => onSaveToProfile(device.id)}
+      onSaveAsProfile={(name) => onSaveAsProfile(device.id, name)}
+      onClose={closeSoundPanel}
+    />
   {/if}
 </article>
 
@@ -325,6 +402,23 @@
     display: flex;
     font-size: 13px;
     line-height: 1.25;
+  }
+
+  .dev-sound {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 13px;
+    line-height: 1.25;
+    color: var(--muted);
+    min-width: 0;
+  }
+
+  .dev-sound-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .meta-rate {
@@ -459,6 +553,32 @@
   .mute-btn.muted {
     border-color: var(--error);
     color: var(--error);
+  }
+
+  .sound-btn {
+    width: 28px;
+    height: 28px;
+    flex: 0 0 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 6px;
+    border: 1px solid var(--rule);
+    background: var(--sidebar);
+    color: var(--silver);
+    cursor: pointer;
+    padding: 0;
+    transition: background-color var(--snap), border-color var(--snap), color var(--snap);
+  }
+
+  .sound-btn:hover {
+    background: var(--panel-2);
+  }
+
+  .sound-btn.open {
+    border-color: var(--silver);
+    color: var(--ink);
+    background: var(--panel-2);
   }
 
   .test-btn {

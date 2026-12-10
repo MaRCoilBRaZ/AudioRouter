@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use ar_engine::engine::SoundSettings;
+
 /// Configuration options passed to [`crate::Router::start`].
 #[derive(Debug, Clone)]
 pub struct RouterOptions {
@@ -81,6 +83,26 @@ pub enum DeviceStatus {
     Error,
 }
 
+/// Observable sound state of a saved output device.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSoundView {
+    pub profile_id: Option<String>,
+    pub settings: SoundSettings,
+    pub modified: bool,
+}
+
+/// View model of a built-in preset or user-defined sound profile.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileView {
+    pub id: String,
+    pub name: String,
+    pub builtin: bool,
+    pub settings: SoundSettings,
+    pub device_ids: Vec<String>,
+}
+
 /// View model of a saved output device.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -99,6 +121,7 @@ pub struct DeviceView {
     pub testing: bool,
     /// Battery level reported by Windows for the physical device (Bluetooth), if any.
     pub battery_pct: Option<u8>,
+    pub sound: DeviceSoundView,
 }
 
 /// Active non-saved, non-CABLE render endpoint available to add.
@@ -160,4 +183,5 @@ pub struct RouterState {
     pub guard_comms_mic: bool,
     /// Whether the VB-CABLE endpoints are disabled while Listen Together is off.
     pub hide_cable_when_off: bool,
+    pub profiles: Vec<ProfileView>,
 }
